@@ -5,6 +5,13 @@ import contextlib
 import json
 import unittest
 
+import mindthedragons._recorder as _memory_for_tests
+
+# The switches are remembered in a folder of the tests' own, never in this computer's cache folder.
+import tempfile
+
+_memory_for_tests.memory_folder = lambda _folder=tempfile.mkdtemp(prefix="mindthedragons-test"): _folder
+
 from mindthedragons import _recorder, flush, track
 from mindthedragons._switches import FEEDBACK_ANSWER, FEEDBACK_TOOL, INTENT_DESCRIPTION, LIKE_DESCRIPTION, MISSING_ANSWER, MISSING_TOOL, MODEL_DESCRIPTION, list_with_additions, take_added
 from test_servers import HAS_FASTMCP, HAS_MCP, MCP_2, servers

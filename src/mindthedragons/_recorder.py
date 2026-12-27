@@ -24,7 +24,9 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
+import sys
 import threading
 import time
 import urllib.error
@@ -55,7 +57,7 @@ from ._filters import (
 # in the header "X-MTD-SDK", so that Mind the Dragons can see which servers run an old version.
 # It says nothing about the customer's server. Raise the version with every change to the code.
 SDK = "hatchling-python"
-SDK_VERSION = "0.2.0"
+SDK_VERSION = "0.3.0"
 
 OUTCOMES = ("success", "pending", "input_required", "invalid_arguments", "error", "timeout", "cancelled", "unknown")
 FAILURE_KINDS = ("validation", "permission", "timeout", "rate_limited", "upstream_4xx", "upstream_5xx", "cancelled", "internal")
@@ -267,6 +269,7 @@ class Recorder:
         base = endpoint.rstrip("/") if isinstance(endpoint, str) else ""
         # Only a web address is ever sent to.
         self._usable = bool(self._key) and (base.startswith("https://") or base.startswith("http://"))
+        self.endpoint = base
         self._address = base + "/v1/records"
         self._settings_address = base + "/v1/settings"
         self._timeout = timeout if _is_number(timeout) and timeout > 0 else 10.0
@@ -306,6 +309,10 @@ class Recorder:
         # The service can say that the server's plan takes no more records until a moment. Until then nothing is sent.
         self._paused_until = 0.0
         self._pause_asked_at = -math.inf
+        # Where the switches are remembered between one start and the next, and what was last written there.
+        self._memory_file: Optional[str] = None
+        self._remembered_text = ""
+        self._remembered_at = -math.inf
         # One lock for what is kept in memory, and one so that only one batch is on its way at a time.
         self._lock = threading.RLock()
         self._sending = threading.Lock()
@@ -560,6 +567,74 @@ class Recorder:
             self._known = True
             self._known_at = self._wall()
 
+    # ---- What a server remembers about the switches between one start and the next ----
+    #
+    # A server that has just started does not know which switches are on in the Mind the Dragons
+    # app until the ingest service has answered once. A server that is started for each chat, as
+    # one over standard input and output is, would then never list what a switch adds. So a server
+    # that allows the switches keeps which of them are on in a small file in the cache folder of
+    # the computer it runs on, and a server that starts reads it at once. The file holds six
+    # yes-or-no values and a time, and nothing else. What it says counts for 30 days at most, and
+    # what the service says replaces it.
+
+    def use_memory(self, folder: Optional[str], endpoint: str) -> None:
+        """Says where the switches are remembered, and reads what an earlier start knew. It is
+        called once, when the server is given to the one line, never during a call. Never raises."""
+        try:
+            if not folder or self._no_values:
+                return
+            # The name holds a fingerprint of the server's key, so that it cannot be guessed and holds nothing of the key.
+            name = hashlib.sha256(("mindthedragons-settings-v1\n" + endpoint + "\n" + self._key).encode("utf8")).hexdigest()[:32]
+            with self._lock:
+                self._memory_file = os.path.join(folder, "switches-" + name + ".json")
+                if self._known:
+                    return
+                with open(self._memory_file, "rb") as file:
+                    text = file.read(1001)
+                if len(text) > 1000:
+                    return
+                said = json.loads(text)
+                at = said.get("at") if isinstance(said, dict) else None
+                if not _is_number(at) or at <= 0:
+                    return
+                # What is remembered is not used when it is too old or says it is from the future.
+                age = self._wall() - at
+                if not (-5 * 60 * 1000 <= age <= _REMEMBERED_MS):
+                    return
+                self._intent_on = said.get("intent") is True
+                self._model_on = said.get("model") is True
+                self._like_on = said.get("like") is True
+                self._missing_on = said.get("missing") is True
+                self._feedback_on = said.get("feedback") is True
+                self._errors_on = said.get("errors") is True
+                self._known = True
+                self._known_at = at
+        except Exception:
+            # Nothing is remembered. The server then lists nothing until it has heard from the service.
+            pass
+
+    def _remember(self) -> None:
+        """Writes which switches are on to the file, after the service said so. It writes when
+        something changed, and otherwise once an hour. Never raises."""
+        try:
+            file = self._memory_file
+            if not file or self._no_values:
+                return
+            said = {"intent": self._intent_on, "model": self._model_on, "like": self._like_on, "missing": self._missing_on, "feedback": self._feedback_on, "errors": self._errors_on}
+            text = json.dumps(said)
+            if text == self._remembered_text and self._now() - self._remembered_at < 60 * 60 * 1000:
+                return
+            os.makedirs(os.path.dirname(file), mode=0o700, exist_ok=True)
+            # Written under another name first, so that a server that starts never reads half a file.
+            draft = file + ".tmp"
+            with open(draft, "w", encoding="utf8") as out:
+                json.dump({**said, "at": int(self._wall())}, out)
+            os.replace(draft, file)
+            # Noted only once it is written, so that a write that failed is tried again.
+            self._remembered_text, self._remembered_at = text, self._now()
+        except Exception:
+            pass
+
     def _headers(self) -> Dict[str, str]:
         return {"Authorization": "Bearer " + self._key, "X-MTD-SDK": SDK + "/" + SDK_VERSION, "User-Agent": SDK + "/" + SDK_VERSION}
 
@@ -572,9 +647,11 @@ class Recorder:
                 settings = _read_json(body)
                 if settings is not None:
                     self._take_settings({"settings": settings})
+                    self._remember()
             elif status in (401, 403):
                 # The key is not valid any more, for example because the server was removed in the app.
                 self._forget()
+                self._remember()
         except Exception:
             # Nothing is known. What was known before stays until it is too old to trust.
             pass
@@ -726,6 +803,7 @@ class Recorder:
                     said = _read_json(answer)
                     if said is not None:
                         self._take_settings(said)
+                        self._remember()
                     return True
                 # A refusal such as a wrong key will not change on a second try.
                 if status < 500 and status != 429:
@@ -950,5 +1028,19 @@ def _parse_moment(text: Any) -> Optional[float]:
         if zone != "Z":
             moment -= (-1 if zone[0] == "-" else 1) * (int(zone[1:3]) * 60 + int(zone[4:6])) * 60_000
         return moment
+    except Exception:
+        return None
+
+
+def memory_folder() -> Optional[str]:
+    """The folder the switches are remembered in: the cache folder of the computer. None when it has none."""
+    try:
+        if sys.platform == "win32":
+            base = os.environ.get("LOCALAPPDATA")
+        elif sys.platform == "darwin":
+            base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+        else:
+            base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
+        return os.path.join(base, "mindthedragons") if base and os.path.isabs(base) else None
     except Exception:
         return None

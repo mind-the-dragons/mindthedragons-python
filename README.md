@@ -132,10 +132,11 @@ Without that word nothing in the Hatchling ever touches a request or an answer. 
 
 1. While a switch is on in the app, your server's list of tools goes out with what the switch adds. It is a copy: your own tools are not changed.
 2. What a switch adds to a call is taken out before your tool's code sees it.
-3. A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer.
+3. A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer. An answer in which your server refuses the request for another reason goes out as it is.
 4. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`. A tool that has an input of the same name itself is left alone.
+5. So that a server that has just started knows which switches are on, the Hatchling keeps that in a small file in the cache folder of the computer it runs on (`mindthedragons/switches-….json`). The file holds six yes-or-no values and a time, and nothing else.
 
-This works on a server that was given to `track`, not on a wrapped web app.
+This works on a server that was given to `track` and on a wrapped web app. On a wrapped web app, a request with nothing of ours in it reaches your app byte for byte.
 
 ## The plain function
 
@@ -179,7 +180,7 @@ Python 3.10 or later. It is tested on Python 3.10 and 3.14, with `mcp` 1.30.0, `
 2. A failed call is recorded only once your server's tools are known, from its answer to `tools/list` or from the `tools` setting.
 3. With the official MCP package version 1 and its low-level `Server`, the line has to come after the tools are added.
 4. A rule of a tool's definition that is a pattern is checked only when the pattern cannot take long to run. A call that breaks another pattern is counted as failed, not as rejected.
-5. On a wrapped web app, `identify()` inside a tool and the switches that add an input or a tool do nothing. Give the server itself to `track` to use them.
+5. On a wrapped web app, `identify()` inside a tool does nothing. Use the `identify` setting there, or give the server itself to `track`. With the switches allowed, a wrapped web app's answer is only changed when it is sent as plain JSON or as an event stream, not packed, and a request of more than 1 MB is handed on as it arrived.
 6. The AI app's name is not seen when the app speaks MCP 2025-11-25 and your server keeps no connection between requests (stateless), because the call then arrives without the name. The `User-Agent` header is still recorded.
 7. It does not promise that every record arrives. What waits in memory when the program ends is sent for at most two seconds.
 

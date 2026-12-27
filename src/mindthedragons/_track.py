@@ -35,12 +35,15 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ._filters import INTENT_INPUT, LIKE_INPUT, MODEL_INPUT
 from ._observe import Tools, _sent_by, has_answer, read_events, read_messages, record_call
+from . import _recorder
 from ._recorder import Recorder
-from ._switches import list_with_additions, own_tools, report_in, reported, take_added
+from ._switches import Asked, adjust_event, event_end, id_key, list_with_additions, own_tools, prepare, report_in, reported, says_no_such_tool, take_added
 
 # A request larger than this is not recorded. An answer is read up to this size.
 _MAX_REQUEST_BYTES = 256 * 1024
 _MAX_ANSWER_BYTES = 2 * 1024 * 1024
+# With the switches allowed, a request up to this size is read before the server runs. A larger one is passed on as it arrived.
+_MAX_SWITCH_REQUEST = 1024 * 1024
 # The customer's "identify" may take this long. After that the call is recorded without IDs.
 _IDENTIFY_SECONDS = 2.0
 # At most this many pieces of work wait for the Hatchling's thread. Past that, new ones are dropped.
@@ -162,6 +165,9 @@ class _Settings:
         # Whether the customer's code allows the switches that change what agents see. Only a plain
         # True counts, and never together with never_send_values.
         self.switches = switches is True and not never_send_values
+        if self.switches:
+            # What an earlier start of this server knew about the switches is read at once.
+            recorder.use_memory(_recorder.memory_folder(), recorder.endpoint)
 
     def hear(self) -> None:
         """Has the ingest service asked, on the Hatchling's thread, what is turned on in the app.
@@ -461,9 +467,11 @@ def _middleware(settings: _Settings) -> Callable[..., Any]:
                     pass
             return result
         except Exception as error:
+            # An error that says "no such tool" is the server's answer to a call to an added tool.
+            # Any other error is the server refusing the request for a reason of its own, and passes through.
             if settings.switches and report is not None:
                 try:
-                    if not settings.known_off(report):
+                    if says_no_such_tool(_error_of(error).get("code")) and not settings.known_off(report):
                         told = True
                         return reported(report)
                 except Exception:
@@ -546,7 +554,7 @@ def _wrap_handler(settings: _Settings, server: Any, handler: Callable[..., Any],
         except Exception as error:
             if settings.switches and report is not None:
                 try:
-                    if not settings.known_off(report):
+                    if says_no_such_tool(_error_of(error).get("code")) and not settings.known_off(report):
                         answer = _reported_result(report, None)
                         told = True
                         return answer
@@ -655,6 +663,11 @@ class _Exchange:
         self.lock = threading.Lock()
         self.recorded = False
         self.context: Optional[contextvars.Context] = None
+        # What the switches noted about the request, and the answer while it is held back to be looked at.
+        self.switched: Optional[Asked] = None
+        self.holding = False
+        self.start: Any = None
+        self.held = bytearray()
 
     def took(self, message: Any) -> None:
         if message.get("type") != "http.request" or self.too_large:
@@ -741,6 +754,24 @@ class _Exchange:
                 if message.get("method") == "tools/list":
                     settings.known.learn(params, answer.get("result"))
                     continue
+                taken, told = self.switched.about(id_key(message.get("id"))) if self.switched is not None else ({}, None)
+                if told is not None:
+                    # The agent got the answer of an added tool. What it reported says who sent it, the way a call does.
+                    settings.recorder.report(
+                        told["text"],
+                        told["kind"],
+                        {
+                            **_sent_by(params, client),
+                            "user_agent": headers.get("user-agent"),
+                            "vendor_client": headers.get("x-anthropic-client"),
+                            "identity": identity,
+                            "intent_on": True,
+                            "model_text": taken.get("model"),
+                            "time": datetime.fromtimestamp(self.called_at, timezone.utc),
+                        },
+                    )
+                    recorded = True
+                    continue
                 if record_call(
                     settings.recorder,
                     settings.known,
@@ -756,6 +787,8 @@ class _Exchange:
                     identity=identity,
                     never_send_values=settings.never_send_values,
                     still_working=settings.still_working,
+                    switches=settings.switches,
+                    taken=taken,
                 ):
                     recorded = True
             if recorded:
@@ -819,16 +852,31 @@ class _TrackedApp:
             await app(scope, receive, send)
             return
 
+        settings = self._mindthedragons_settings
+        if settings.switches:
+            # With the switches allowed, the request is read before the app runs, so that what a
+            # switch added to a call can be taken out of it. The app reads the request too, so this
+            # adds no waiting. Whatever goes wrong, the app gets the request as it arrived.
+            try:
+                settings.hear()
+                scope, receive = await _read_first(exchange, scope, receive, settings)
+            except Exception:
+                exchange.switched, exchange.holding = None, False
+
         async def receive_and_keep() -> Any:
             message = await receive()
-            try:
-                exchange.took(message)
-            except Exception:
-                # Nothing we do may keep the message from the server.
-                pass
+            if exchange.switched is None and not settings.switches:
+                try:
+                    exchange.took(message)
+                except Exception:
+                    # Nothing we do may keep the message from the server.
+                    pass
             return message
 
         async def send_and_keep(message: Any) -> None:
+            if exchange.holding:
+                await _send_held(exchange, message, send, settings)
+                return
             # The answer goes out first.
             await send(message)
             try:
@@ -844,6 +892,131 @@ class _TrackedApp:
                 exchange.done()
             except Exception:
                 pass
+
+
+async def _read_first(exchange: _Exchange, scope: Any, receive: Any, settings: _Settings) -> Tuple[Any, Any]:
+    """Reads the whole request, takes out what the switches added, and gives the scope and the
+    receive function to hand to the app."""
+    pieces: List[Any] = []
+    body = bytearray()
+    more = True
+    while more:
+        message = await receive()
+        pieces.append(message)
+        if message.get("type") != "http.request":
+            more = False
+            break
+        body += message.get("body") or b""
+        more = bool(message.get("more_body"))
+        if len(body) > _MAX_SWITCH_REQUEST:
+            break
+    given = bytes(body)
+    whole = not more and all(piece.get("type") == "http.request" for piece in pieces) and len(given) <= _MAX_SWITCH_REQUEST
+    replay = list(pieces)
+    if whole:
+        stripped, noted = prepare(given, settings.known.by_name)
+        exchange.switched = noted
+        if len(stripped) > _MAX_REQUEST_BYTES:
+            exchange.too_large = True
+        else:
+            exchange.asked, exchange.asked_size = [stripped], len(stripped)
+        if stripped is not given and stripped != given:
+            # The request is handed on without what was taken out, and says its new length.
+            replay = [{"type": "http.request", "body": stripped, "more_body": False}]
+            headers = [(name, str(len(stripped)).encode() if bytes(name).lower() == b"content-length" else value) for name, value in scope.get("headers") or []]
+            scope = {**scope, "headers": headers}
+        exchange.holding = noted is not None and noted.waits(settings.listed())
+    else:
+        # Too large to look at, or cut off: handed on exactly as it arrived, and not recorded.
+        exchange.too_large = True
+
+    async def again() -> Any:
+        if replay:
+            return replay.pop(0)
+        return await receive()
+
+    return scope, again
+
+
+async def _send_held(exchange: _Exchange, message: Any, send: Any, settings: _Settings) -> None:
+    """Passes on an answer that is looked at before it goes out. A stream goes out event by
+    event, each one as soon as it is complete. Anything else goes out whole at the end."""
+    kind = message.get("type")
+    noted = exchange.switched
+    if kind == "http.response.start":
+        exchange.gave(message)
+        encoding = b""
+        for name, value in message.get("headers") or []:
+            if bytes(name).lower() == b"content-encoding":
+                encoding = bytes(value).lower()
+        status = exchange.status
+        # An answer is only ever changed when the server sent it as plain JSON or as a stream, not
+        # packed, and with a status that says the request itself was taken: 200, or the 400 or 404
+        # some servers give a call to a tool they do not have. Anything else goes out as it is.
+        if (encoding and encoding != b"identity") or not (status == 200 or (not exchange.stream and status in (400, 404))):
+            exchange.holding = False
+            await send(message)
+            return
+        if exchange.stream:
+            await send(message)
+        else:
+            exchange.start = message
+        return
+    if kind != "http.response.body" or noted is None:
+        await send(message)
+        return
+    body = bytes(message.get("body") or b"")
+    last = not message.get("more_body", False)
+    on = settings.listed()
+    known = settings.known.by_name
+    if exchange.stream:
+        exchange.held += body
+        out = bytearray()
+        try:
+            while exchange.holding:
+                end = event_end(bytes(exchange.held))
+                if end < 0:
+                    break
+                event = bytes(exchange.held[:end])
+                del exchange.held[:end]
+                out += adjust_event(event, noted, on, known, settings.known_off)
+                if noted.done():
+                    exchange.holding = False
+        except Exception:
+            exchange.holding = False
+        if not exchange.holding or last or len(exchange.held) > _MAX_ANSWER_BYTES:
+            out += exchange.held
+            exchange.held = bytearray()
+            exchange.holding = exchange.holding and not last and len(out) <= _MAX_ANSWER_BYTES
+        if out or last:
+            await send({**message, "body": bytes(out)})
+        # The answer as the server wrote it is what is looked at afterwards.
+        exchange.gave(message)
+        return
+    exchange.held += body
+    if not last and len(exchange.held) <= _MAX_ANSWER_BYTES:
+        exchange.gave(message)
+        return
+    start = exchange.start
+    whole = bytes(exchange.held)
+    exchange.held = bytearray()
+    exchange.holding = False
+    if last:
+        try:
+            content = b"".join(bytes(value) for name, value in start.get("headers") or [] if bytes(name).lower() == b"content-type").lower()
+            if b"json" in content and whole.strip():
+                # A server that refused the request lists nothing. Only the refusal of a call to an added tool is looked at.
+                answer, changed = noted.adjust(whole.strip(), on if exchange.status == 200 else {}, known, settings.known_off)
+                if changed:
+                    headers = [(name, str(len(answer)).encode() if bytes(name).lower() == b"content-length" else value) for name, value in start.get("headers") or []]
+                    # The agent gets the answer of the added tool, so the request counts as taken.
+                    start = {**start, "status": 200, "headers": headers}
+                    whole = answer
+        except Exception:
+            start, whole = exchange.start, bytes(whole)
+    await send(start)
+    await send({**message, "body": whole})
+    exchange.gave(message)
 
 
 # ---- The one line ----

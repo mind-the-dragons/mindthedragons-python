@@ -24,9 +24,11 @@
 from __future__ import annotations
 
 import copy
+import json
+import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-from ._filters import INTENT_INPUT, LIKE_INPUT, MODEL_INPUT
+from ._filters import INTENT_INPUT, LIKE_INPUT, MODEL_INPUT, number_text
 
 # How the added inputs are described to agents. The Mind the Dragons app shows the same texts.
 INTENT_DESCRIPTION = "Optional. In one short sentence, say why you are calling this tool: what you are trying to get done. Do not include personal data, passwords or keys."
@@ -214,3 +216,282 @@ def own_tools(tools: Any) -> Any:
                 tool = {**tool, "inputSchema": {**schema, "properties": {name: value for name, value in properties.items() if name not in ours}}}
         out.append(tool)
     return out
+
+
+# ---- Messages as they go over the wire ----
+#
+# For a web app that is wrapped, the switches work on the bytes of a request and of an answer.
+# A request or an answer that holds nothing of ours is passed on byte for byte.
+
+_OUR_PREFIX = b"mindthedragons_"
+
+
+class _Number(str):
+    """A number exactly as it was written, so that a message that is written out again holds the same number."""
+
+
+def _decode_exact(text: bytes) -> Any:
+    return json.loads(text, parse_float=_Number)
+
+
+def _write(value: Any, out: List[str]) -> None:
+    if isinstance(value, _Number):
+        out.append(str(value))
+    elif isinstance(value, str):
+        out.append(json.dumps(value, ensure_ascii=False))
+    elif value is True:
+        out.append("true")
+    elif value is False:
+        out.append("false")
+    elif value is None:
+        out.append("null")
+    elif isinstance(value, int):
+        out.append(str(value))
+    elif isinstance(value, float):
+        out.append(json.dumps(value))
+    elif isinstance(value, dict):
+        out.append("{")
+        for at, (name, one) in enumerate(value.items()):
+            if at:
+                out.append(",")
+            out.append(json.dumps(str(name), ensure_ascii=False))
+            out.append(":")
+            _write(one, out)
+        out.append("}")
+    elif isinstance(value, (list, tuple)):
+        out.append("[")
+        for at, one in enumerate(value):
+            if at:
+                out.append(",")
+            _write(one, out)
+        out.append("]")
+    else:
+        raise TypeError("not JSON")
+
+
+def _encode(value: Any) -> bytes:
+    out: List[str] = []
+    _write(value, out)
+    return "".join(out).encode("utf8")
+
+
+def _plain(value: Any) -> Any:
+    """A value that was read exactly, with ordinary numbers, for the code that works out facts."""
+    if isinstance(value, _Number):
+        return float(value)
+    if isinstance(value, dict):
+        return {name: _plain(one) for name, one in value.items()}
+    if isinstance(value, list):
+        return [_plain(one) for one in value]
+    return value
+
+
+def id_key(given: Any) -> str:
+    """The id of a message, written so that the id of a request and of its answer compare as equal."""
+    if isinstance(given, bool) or given is None:
+        return ""
+    if isinstance(given, _Number):
+        return "n:" + number_text(float(given))
+    if isinstance(given, (int, float)):
+        return "n:" + number_text(given)
+    if isinstance(given, str):
+        return "s:" + given
+    return ""
+
+
+def refused(answer: Dict[str, Any]) -> bool:
+    """Whether the server answered a call to an added tool by saying it has no such tool: a result
+    marked as an error, or an error that says the method or its parameters are not valid. Any other
+    error is the server refusing the request for a reason of its own, such as a version of MCP it
+    does not speak, and is handed back as it is."""
+    failed = answer.get("error")
+    if isinstance(failed, dict):
+        return says_no_such_tool(failed.get("code"))
+    result = answer.get("result")
+    return isinstance(result, dict) and result.get("isError") is True
+
+
+def says_no_such_tool(code: Any) -> bool:
+    """Whether the number of an error says that the method or its parameters are not valid."""
+    try:
+        return not isinstance(code, bool) and float(code) in (-32602.0, -32601.0)
+    except Exception:
+        return False
+
+
+class Asked:
+    """What the switches noted about one request that is under way."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        # The ids of the requests for the list of tools, and of the calls to an added tool, whose answer has not gone out yet.
+        self.lists: set = set()
+        self.waiting: set = set()
+        # The calls to an added tool, by id, and the ones the agent got the added tool's answer for.
+        self.reports: Dict[str, Dict[str, Any]] = {}
+        self.told: set = set()
+        # What was taken out of each call, by id.
+        self.taken: Dict[str, Dict[str, Any]] = {}
+
+    def about(self, key: str) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+        """What was noted about one message, for the code that records it afterwards."""
+        with self.lock:
+            return self.taken.get(key) or {}, self.reports.get(key) if key in self.told else None
+
+    def waits(self, on: Dict[str, bool]) -> bool:
+        """Whether an answer has to be looked at before it goes out: a list of tools while a
+        switch is on, or the answer to a call to an added tool."""
+        with self.lock:
+            return bool((self.lists and any(on.values())) or self.waiting)
+
+    def done(self) -> bool:
+        with self.lock:
+            return not self.lists and not self.waiting
+
+    def adjust(self, payload: bytes, on: Dict[str, bool], known: Dict[str, Dict[str, Any]], known_off: Any) -> Tuple[bytes, bool]:
+        """Looks at one JSON text of an answer before it goes out: one message or a list of them.
+        It returns the text to send: the bytes the server wrote, unless a list of tools gets what
+        is turned on in the app, or the refusal of a call to an added tool becomes that tool's answer."""
+        try:
+            value = _decode_exact(payload)
+        except Exception:
+            return payload, False
+        changed = False
+
+        def look(message: Any) -> Any:
+            nonlocal changed
+            if not isinstance(message, dict):
+                return message
+            key = id_key(message.get("id"))
+            if not key or ("result" not in message and "error" not in message):
+                return message
+            if key in self.lists:
+                self.lists.discard(key)
+                added = list_with_additions(message.get("result"), on, known)
+                if added is None:
+                    return message
+                changed = True
+                return {**message, "result": added}
+            if key not in self.waiting:
+                return message
+            self.waiting.discard(key)
+            report = self.reports.get(key)
+            if report is None or not refused(message) or known_off(report):
+                return message
+            # The server said it has no such tool. The agent gets the answer of the added tool.
+            self.told.add(key)
+            changed = True
+            answer = {name: one for name, one in message.items() if name != "error"}
+            answer["result"] = reported(report, message.get("result"))
+            return answer
+
+        with self.lock:
+            out = [look(one) for one in value] if isinstance(value, list) else look(value)
+        if not changed:
+            return payload, False
+        try:
+            return _encode(out), True
+        except Exception:
+            return payload, False
+
+
+def prepare(body: bytes, known: Dict[str, Dict[str, Any]]) -> Tuple[bytes, Optional[Asked]]:
+    """Looks at a request before the server sees it. It takes what the switches added out of every
+    call, and notes requests for the list of tools and calls to an added tool. It returns the
+    request to hand to the server: the bytes that arrived, unless something was taken out."""
+    # A request that holds nothing of ours and asks for no list is not even read.
+    if _OUR_PREFIX not in body and b"tools/list" not in body:
+        return body, None
+    try:
+        value = _decode_exact(body)
+    except Exception:
+        return body, None
+    noted = Asked()
+    changed = False
+
+    def look(message: Any) -> Any:
+        nonlocal changed
+        if not isinstance(message, dict):
+            return message
+        key = id_key(message.get("id"))
+        if not key:
+            return message
+        if message.get("method") == "tools/list":
+            noted.lists.add(key)
+            return message
+        params = message.get("params")
+        if message.get("method") != "tools/call" or not isinstance(params, dict):
+            return message
+        report = report_in(_plain(params), known)
+        if report is not None:
+            noted.reports[key] = report
+            noted.waiting.add(key)
+        rest, taken = take_added(params, known)
+        if not taken:
+            return message
+        noted.taken[key] = _plain(taken)
+        changed = True
+        return {**message, "params": rest}
+
+    out = [look(one) for one in value] if isinstance(value, list) else look(value)
+    if not noted.lists and not noted.reports and not noted.taken:
+        return body, None
+    if not changed:
+        return body, noted
+    try:
+        return _encode(out), noted
+    except Exception:
+        return body, None
+
+
+def event_end(text: bytes) -> int:
+    """Where the first event of an event stream ends: just after its empty line. -1 when it has not all arrived."""
+    at = 0
+    while at < len(text):
+        sign = text[at]
+        if sign not in (10, 13):
+            at += 1
+            continue
+        # The end of a line: a line feed, a carriage return, or the two together.
+        following = at + 1
+        if sign == 13:
+            if following >= len(text):
+                return -1
+            if text[following] == 10:
+                following += 1
+        if following >= len(text):
+            return -1
+        if text[following] == 10:
+            return following + 1
+        if text[following] == 13:
+            if following + 1 >= len(text):
+                return -1
+            return following + 2 if text[following + 1] == 10 else following + 1
+        at = following
+    return -1
+
+
+def adjust_event(event: bytes, noted: Asked, on: Dict[str, bool], known: Dict[str, Dict[str, Any]], known_off: Any) -> bytes:
+    """One event of a stream as it goes out: byte for byte as the server wrote it, unless it is the
+    answer to a request for the list of tools or to a call to an added tool."""
+    try:
+        text = event.decode("utf8")
+        ending = "\r\n" if "\r\n" in text else "\r" if "\r" in text else "\n"
+        lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        data = [line[5:][1:] if line[5:].startswith(" ") else line[5:] for line in lines if line.startswith("data:")]
+        if not data:
+            return event
+        answer, changed = noted.adjust("\n".join(data).encode("utf8"), on, known, known_off)
+        if not changed:
+            return event
+        written: List[str] = []
+        placed = False
+        for line in lines:
+            if not line.startswith("data:"):
+                written.append(line)
+            elif not placed:
+                written.append("data: " + answer.decode("utf8"))
+                placed = True
+        return ending.join(written).encode("utf8")
+    except Exception:
+        return event
