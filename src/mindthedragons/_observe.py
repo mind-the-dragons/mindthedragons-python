@@ -378,6 +378,8 @@ def record_call(
     identity: Optional[Dict[str, Any]] = None,
     never_send_values: bool = False,
     still_working: Optional[Callable[[Dict[str, Any], str], Any]] = None,
+    switches: bool = False,
+    taken: Optional[Dict[str, Any]] = None,
 ) -> bool:
     """Works out the facts of one tool call and hands them to the recorder. False when nothing was recorded."""
     name = params.get("name")
@@ -430,6 +432,13 @@ def record_call(
     facts.update(_sent_by(params, client))
     if identity:
         facts["identity"] = identity
+    if switches:
+        # With the switches allowed, the recorder marks the call and sends what the agent added,
+        # but only what the service says the customer has turned on in the app.
+        facts["intent_on"] = True
+        facts["intent_text"] = (taken or {}).get("intent")
+        facts["model_text"] = (taken or {}).get("model")
+        facts["like_text"] = (taken or {}).get("like")
     recorder.record(facts)
     return True
 

@@ -55,7 +55,7 @@ from ._filters import (
 # in the header "X-MTD-SDK", so that Mind the Dragons can see which servers run an old version.
 # It says nothing about the customer's server. Raise the version with every change to the code.
 SDK = "hatchling-python"
-SDK_VERSION = "0.1.0"
+SDK_VERSION = "0.2.0"
 
 OUTCOMES = ("success", "pending", "input_required", "invalid_arguments", "error", "timeout", "cancelled", "unknown")
 FAILURE_KINDS = ("validation", "permission", "timeout", "rate_limited", "upstream_4xx", "upstream_5xx", "cancelled", "internal")
@@ -581,6 +581,10 @@ class Recorder:
         finally:
             if self._turned_on_at == before:
                 self._ask_failed_at = self._now()
+
+    def refresh_is_due(self) -> bool:
+        """Whether refresh() would ask now. It only looks at what is in memory."""
+        return self._usable and self._now() - self._turned_on_at >= _ASK_EVERY_MS and self._now() - self._asked_at >= _ASK_EVERY_MS
 
     def refresh(self) -> None:
         """Asks the ingest service what is turned on, unless it said so or was asked a short while ago. Never raises."""

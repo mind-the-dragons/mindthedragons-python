@@ -122,7 +122,20 @@ Some things are turned on in the Mind the Dragons app, with no change to your co
 
 **Real IDs.** See [Who a call is for](#who-a-call-is-for).
 
-The switches that add an input or a tool to your server ("Likes", "Reasons for calls", "What is missing", "Feedback", "AI model name") are not in the Hatchling for Python yet. Turning them on in the app changes nothing on a Python server.
+**What agents see.** "Likes", "Reasons for calls", "What is missing", "Feedback" and "AI model name" add an optional input or a tool to your server, so your code has to allow them first, once:
+
+```python
+track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="ENDPOINT", allow_app_switches=True)
+```
+
+Without that word nothing in the Hatchling ever touches a request or an answer. With it:
+
+1. While a switch is on in the app, your server's list of tools goes out with what the switch adds. It is a copy: your own tools are not changed.
+2. What a switch adds to a call is taken out before your tool's code sees it.
+3. A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer.
+4. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`. A tool that has an input of the same name itself is left alone.
+
+This works on a server that was given to `track`, not on a wrapped web app.
 
 ## The plain function
 
@@ -150,7 +163,8 @@ recorder.record(tool="list_sightings", outcome="invalid_arguments", invalid_inpu
 | `identify` | Says who a call is for. |
 | `id_secret` | A secret of your own that IDs are scrambled with. Without it the server's key is used, and scrambled IDs start over when the key is replaced. |
 | `still_working` | For a server with long jobs that has its own way of answering "still working". |
-| `never_send_values` | `True` makes sure no value an agent sends and no error message ever leaves your server. |
+| `allow_app_switches` | `True` allows the switches in the app that add an input or a tool. |
+| `never_send_values` | `True` makes sure no value an agent sends and no error message ever leaves your server. It also rules out the switches that add an input or a tool. |
 | `never_send_real_ids` | `True` makes sure no ID ever leaves your server unscrambled. |
 | `never_send_address` | `True` makes sure nothing about where your server is reached is sent. |
 | `timeout` | How long one try at sending may take, in seconds. Default 10. |
@@ -165,8 +179,9 @@ Python 3.10 or later. It is tested on Python 3.10 and 3.14, with `mcp` 1.30.0, `
 2. A failed call is recorded only once your server's tools are known, from its answer to `tools/list` or from the `tools` setting.
 3. With the official MCP package version 1 and its low-level `Server`, the line has to come after the tools are added.
 4. A rule of a tool's definition that is a pattern is checked only when the pattern cannot take long to run. A call that breaks another pattern is counted as failed, not as rejected.
-5. The AI app's name is not seen when the app speaks MCP 2025-11-25 and your server keeps no connection between requests (stateless), because the call then arrives without the name. The `User-Agent` header is still recorded.
-6. It does not promise that every record arrives. What waits in memory when the program ends is sent for at most two seconds.
+5. On a wrapped web app, `identify()` inside a tool and the switches that add an input or a tool do nothing. Give the server itself to `track` to use them.
+6. The AI app's name is not seen when the app speaks MCP 2025-11-25 and your server keeps no connection between requests (stateless), because the call then arrives without the name. The `User-Agent` header is still recorded.
+7. It does not promise that every record arrives. What waits in memory when the program ends is sent for at most two seconds.
 
 ## Working on the Hatchling
 

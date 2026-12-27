@@ -8,7 +8,10 @@
 #   - It adds no waiting to the server's answer. While a call is under way it only notes the time
 #     and keeps hold of what it was given. Everything else happens afterwards, on a thread of the
 #     Hatchling's own: reading the request and the answer, working out the facts, and sending them.
-#   - It never changes the request, the answer, or an error the server raises.
+#   - It never changes the request, the answer, or an error the server raises. The one exception
+#     is what the switches in the Mind the Dragons app add, which the customer's own code has to
+#     allow first with allow_app_switches=True (see _switches.py). Without it, nothing in this
+#     file touches a request or an answer.
 #   - It reads inputs and outputs only in memory, on the customer's server, to work out facts:
 #     which tool, whether the call was rejected, and which input was not valid. Only those facts
 #     are sent. By default no value is sent. What a tool sends back is never sent.
@@ -22,6 +25,7 @@ import atexit
 import collections
 import collections.abc
 import contextvars
+import dataclasses
 import inspect
 import os
 import threading
@@ -29,8 +33,10 @@ import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from ._observe import Tools, has_answer, read_events, read_messages, record_call
+from ._filters import INTENT_INPUT, LIKE_INPUT, MODEL_INPUT
+from ._observe import Tools, _sent_by, has_answer, read_events, read_messages, record_call
 from ._recorder import Recorder
+from ._switches import list_with_additions, own_tools, report_in, reported, take_added
 
 # A request larger than this is not recorded. An answer is read up to this size.
 _MAX_REQUEST_BYTES = 256 * 1024
@@ -144,15 +150,35 @@ def flush(timeout: float = 5.0) -> bool:
 
 
 class _Settings:
-    __slots__ = ("key", "endpoint", "tools", "path", "identify", "still_working", "never_send_values", "recorder", "known")
+    __slots__ = ("path", "identify", "still_working", "never_send_values", "switches", "recorder", "known")
 
-    def __init__(self, recorder: Recorder, tools: Optional[Sequence[Dict[str, Any]]], path: Optional[str], identify: Any, still_working: Any, never_send_values: bool) -> None:
+    def __init__(self, recorder: Recorder, tools: Optional[Sequence[Dict[str, Any]]], path: Optional[str], identify: Any, still_working: Any, never_send_values: bool, switches: bool = False) -> None:
         self.recorder = recorder
-        self.known = Tools(recorder, tools)
+        self.known = Tools(recorder, own_tools(tools) if tools is not None else None)
         self.path = path
         self.identify = identify
         self.still_working = still_working
         self.never_send_values = never_send_values
+        # Whether the customer's code allows the switches that change what agents see. Only a plain
+        # True counts, and never together with never_send_values.
+        self.switches = switches is True and not never_send_values
+
+    def hear(self) -> None:
+        """Has the ingest service asked, on the Hatchling's thread, what is turned on in the app.
+        The recorder asks only when it has not heard or asked for a while. Nothing waits for it."""
+        try:
+            if self.switches and self.recorder.refresh_is_due():
+                _worker.submit(self.recorder.refresh)
+        except Exception:
+            pass
+
+    def listed(self) -> Dict[str, bool]:
+        recorder = self.recorder
+        return {"intent": recorder.intent_listed(), "model": recorder.model_listed(), "like": recorder.like_listed(), "missing": recorder.missing_listed(), "feedback": recorder.feedback_listed()}
+
+    def known_off(self, report: Dict[str, Any]) -> bool:
+        """Whether this copy of the server knows that the switch a report belongs to is off."""
+        return self.recorder.missing_known_off() if report["kind"] == "missing" else self.recorder.feedback_known_off()
 
 
 _recorders: Dict[Tuple[str, str], Recorder] = {}
@@ -303,6 +329,8 @@ def _finish(
     seen: Seen,
     context: Optional[contextvars.Context],
     note: Optional[Dict[str, Any]],
+    taken: Optional[Dict[str, Any]] = None,
+    report: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Runs on the Hatchling's thread, after the answer has been handed back."""
     wire_params = _plain(params)
@@ -311,12 +339,34 @@ def _finish(
     wire_result = wire_result if isinstance(wire_result, dict) else None
     if method == "tools/list":
         if wire_result is not None:
-            settings.known.learn(wire_params, wire_result)
+            # The server's tools are learned from its own list, without what the switches added to it.
+            settings.known.learn(wire_params, _own_list(wire_result) if settings.switches else wire_result)
         return
+    if taken and isinstance(wire_params.get("arguments"), dict):
+        # What a switch added to the call is not one of the tool's inputs.
+        ours = {"intent": INTENT_INPUT, "model": MODEL_INPUT, "like": LIKE_INPUT}
+        wire_params = {**wire_params, "arguments": {name: value for name, value in wire_params["arguments"].items() if name not in [ours[what] for what in taken]}}
     if raised is None and wire_result is None:
         return
     headers = _headers_of(request)
     seen.headers = _all_headers(request)
+    if report is not None:
+        # The agent got the answer of an added tool. What it reported says who sent it, the way a call does.
+        settings.recorder.report(
+            report["text"],
+            report["kind"],
+            {
+                **_sent_by(wire_params, client),
+                "user_agent": headers.get("user-agent"),
+                "vendor_client": headers.get("x-anthropic-client"),
+                "identity": _who_is(settings, seen, context, note),
+                "intent_on": True,
+                "model_text": (taken or {}).get("model"),
+                "time": datetime.fromtimestamp(called_at, timezone.utc),
+            },
+        )
+        _worker.send_soon(settings.recorder)
+        return
     recorded = record_call(
         settings.recorder,
         settings.known,
@@ -332,6 +382,8 @@ def _finish(
         identity=_who_is(settings, seen, context, note),
         never_send_values=settings.never_send_values,
         still_working=settings.still_working,
+        switches=settings.switches,
+        taken=taken,
     )
     if recorded:
         _worker.send_soon(settings.recorder)
@@ -367,6 +419,7 @@ def _middleware(settings: _Settings) -> Callable[..., Any]:
         try:
             method = getattr(ctx, "method", None)
             watched = method in ("tools/call", "tools/list") and getattr(ctx, "request_id", None) is not None
+            settings.hear()
         except Exception:
             watched = False
         if not watched:
@@ -377,11 +430,44 @@ def _middleware(settings: _Settings) -> Callable[..., Any]:
         token = _noted.set(note)
         raised: Optional[BaseException] = None
         result: Any = None
+        params = getattr(ctx, "params", None)
+        taken: Dict[str, Any] = {}
+        report: Optional[Dict[str, Any]] = None
+        told = False
+        given = ctx
+        if settings.switches and method == "tools/call":
+            # What a switch adds to a call is taken out here, so the server's own code never sees
+            # it. The call that arrived is not changed: the server is handed a copy without it.
+            try:
+                report = report_in(params, settings.known.by_name)
+                params, taken = take_added(params, settings.known.by_name)
+                if taken:
+                    given = dataclasses.replace(ctx, params=params)
+            except Exception:
+                given, params, taken, report = ctx, getattr(ctx, "params", None), {}, None
         try:
             # The server runs exactly as it would without us. If it raises, the error passes through untouched.
-            result = await call_next(ctx)
+            result = await call_next(given)
+            if settings.switches:
+                try:
+                    if method == "tools/list":
+                        # The list of tools goes out with what is turned on in the app. It is a copy.
+                        result = list_with_additions(result, settings.listed(), settings.known.by_name) or result
+                    elif report is not None and isinstance(result, dict) and result.get("isError") is True and not settings.known_off(report):
+                        # The server said it has no such tool. The agent gets the answer of the added tool.
+                        result = reported(report, result)
+                        told = True
+                except Exception:
+                    pass
             return result
         except Exception as error:
+            if settings.switches and report is not None:
+                try:
+                    if not settings.known_off(report):
+                        told = True
+                        return reported(report)
+                except Exception:
+                    pass
             raised = error
             raise
         finally:
@@ -393,15 +479,24 @@ def _middleware(settings: _Settings) -> Callable[..., Any]:
             try:
                 request = getattr(ctx, "request", None)
                 client = _client_name(getattr(ctx, "session", None))
-                params = getattr(ctx, "params", None)
                 seen = Seen(context=ctx, request=request)
                 context = contextvars.copy_context() if callable(settings.identify) else None
-                _worker.submit(lambda: _finish(settings, method, params, result, raised, started, finished, called_at, request, client, seen, context, note))
+                _worker.submit(lambda: _finish(settings, method, params, result, raised, started, finished, called_at, request, client, seen, context, note, taken, report if told else None))
             except Exception:
                 # Nothing we do may change the answer.
                 pass
 
     return mindthedragons
+
+
+def _own_list(result: Any) -> Any:
+    """A list of tools without what the switches added to it."""
+    try:
+        if isinstance(result, dict) and isinstance(result.get("tools"), list):
+            return {**result, "tools": own_tools(result["tools"])}
+    except Exception:
+        pass
+    return result
 
 
 # ---- A server of the official MCP package, version 1 ----
@@ -418,10 +513,45 @@ def _wrap_handler(settings: _Settings, server: Any, handler: Callable[..., Any],
         token = _noted.set(note)
         raised: Optional[BaseException] = None
         result: Any = None
+        taken: Dict[str, Any] = {}
+        report: Optional[Dict[str, Any]] = None
+        told = False
+        given = request
         try:
-            result = await handler(request)
+            settings.hear()
+            if settings.switches and method == "tools/call":
+                # What a switch adds to a call is taken out here, so the server's own code never
+                # sees it. The request that arrived is not changed: the server is handed a copy.
+                asked = getattr(request, "params", None)
+                light = {"name": getattr(asked, "name", None), "arguments": getattr(asked, "arguments", None)}
+                report = report_in(light, settings.known.by_name)
+                stripped, taken = take_added(light, settings.known.by_name)
+                if taken:
+                    given = request.model_copy(update={"params": asked.model_copy(update={"arguments": stripped["arguments"]})})
+        except Exception:
+            given, taken, report = request, {}, None
+        try:
+            result = await handler(given)
+            if settings.switches:
+                try:
+                    if method == "tools/list":
+                        result = _list_for_agents(settings, result) or result
+                    elif report is not None and getattr(getattr(result, "root", result), "isError", False) is True and not settings.known_off(report):
+                        # The server said it has no such tool. The agent gets the answer of the added tool.
+                        result = _reported_result(report, result)
+                        told = True
+                except Exception:
+                    pass
             return result
         except Exception as error:
+            if settings.switches and report is not None:
+                try:
+                    if not settings.known_off(report):
+                        answer = _reported_result(report, None)
+                        told = True
+                        return answer
+                except Exception:
+                    pass
             raised = error
             raise
         finally:
@@ -443,12 +573,45 @@ def _wrap_handler(settings: _Settings, server: Any, handler: Callable[..., Any],
                 answer = getattr(result, "root", result)
                 seen = Seen(context=ctx, request=http)
                 context = contextvars.copy_context() if callable(settings.identify) else None
-                _worker.submit(lambda: _finish(settings, method, params, answer, raised, started, finished, called_at, http, client, seen, context, note))
+                _worker.submit(lambda: _finish(settings, method, params, answer, raised, started, finished, called_at, http, client, seen, context, note, taken, report if told else None))
             except Exception:
                 pass
 
     mindthedragons._mindthedragons = True  # type: ignore[attr-defined]
     return mindthedragons
+
+
+def _list_for_agents(settings: _Settings, result: Any) -> Any:
+    """Version 1 keeps a list of tools as its own objects. This makes the list that goes out with
+    what is turned on in the app, as new objects of the same kind. None when nothing changes."""
+    on = settings.listed()
+    if not any(on.values()):
+        return None
+    root = getattr(result, "root", result)
+    listed = getattr(root, "tools", None)
+    if not isinstance(listed, list):
+        return None
+    wire = {"tools": [_plain(tool) for tool in listed], "nextCursor": getattr(root, "nextCursor", None)}
+    changed = list_with_additions(wire, on, settings.known.by_name)
+    if changed is None:
+        return None
+    import mcp.types as types
+
+    tools = [old if new is before else types.Tool.model_validate(new) for new, before, old in zip(changed["tools"], wire["tools"], listed)]
+    tools += [types.Tool.model_validate(new) for new in changed["tools"][len(listed):]]
+    fresh = root.model_copy(update={"tools": tools})
+    return type(result)(fresh) if root is not result else fresh
+
+
+def _reported_result(report: Dict[str, Any], refusal: Any) -> Any:
+    """The answer of an added tool, as an object of version 1."""
+    import mcp.types as types
+
+    said = reported(report)
+    answer = types.CallToolResult(content=[types.TextContent(type="text", text=said["content"][0]["text"])], isError=False)
+    if refusal is not None and getattr(refusal, "root", refusal) is not refusal:
+        return type(refusal)(answer)
+    return types.ServerResult(answer)
 
 
 def _track_handlers(settings: _Settings, server: Any) -> bool:
@@ -701,6 +864,7 @@ def track(
     never_send_values: bool = False,
     never_send_real_ids: bool = False,
     never_send_address: bool = False,
+    allow_app_switches: bool = False,
     timeout: float = 10.0,
 ) -> Any:
     """Tracks an MCP server. Give it one of these, and it hands the same kind of thing back:
@@ -725,7 +889,10 @@ def track(
             never_send_real_ids=never_send_real_ids,
             never_send_address=never_send_address,
         )
-        settings = _Settings(recorder, tools, path, identify, still_working, bool(never_send_values))
+        settings = _Settings(recorder, tools, path, identify, still_working, bool(never_send_values), allow_app_switches)
+        # A server that allows the switches asks at once what is turned on, on the Hatchling's
+        # thread, so that it knows before an AI app asks for the list of tools.
+        settings.hear()
         for target in (server, getattr(server, "_mcp_server", None), getattr(server, "_lowlevel_server", None)):
             if target is None:
                 continue
