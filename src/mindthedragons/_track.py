@@ -1,0 +1,793 @@
+# The Mind the Dragons Hatchling for Python: the one-line install.
+#
+#   track(server, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="...")
+#
+# It listens to what the server is asked and what it answers. The server's own code does not change.
+#
+# Rules this file must keep:
+#   - It adds no waiting to the server's answer. While a call is under way it only notes the time
+#     and keeps hold of what it was given. Everything else happens afterwards, on a thread of the
+#     Hatchling's own: reading the request and the answer, working out the facts, and sending them.
+#   - It never changes the request, the answer, or an error the server raises.
+#   - It reads inputs and outputs only in memory, on the customer's server, to work out facts:
+#     which tool, whether the call was rejected, and which input was not valid. Only those facts
+#     are sent. By default no value is sent. What a tool sends back is never sent.
+#   - Who a call is for is optional. The customer's code says it, with the "identify" setting or
+#     the identify() function. Each ID is scrambled on the customer's server before it is sent.
+#   - A problem in this file must never reach the customer's server. Every step is guarded.
+
+from __future__ import annotations
+
+import atexit
+import collections
+import collections.abc
+import contextvars
+import inspect
+import os
+import threading
+import time
+from datetime import datetime, timezone
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+from ._observe import Tools, has_answer, read_events, read_messages, record_call
+from ._recorder import Recorder
+
+# A request larger than this is not recorded. An answer is read up to this size.
+_MAX_REQUEST_BYTES = 256 * 1024
+_MAX_ANSWER_BYTES = 2 * 1024 * 1024
+# The customer's "identify" may take this long. After that the call is recorded without IDs.
+_IDENTIFY_SECONDS = 2.0
+# At most this many pieces of work wait for the Hatchling's thread. Past that, new ones are dropped.
+_MAX_WAITING_WORK = 2000
+# How many connections' AI app names are remembered, for servers reached over HTTP.
+_MAX_REMEMBERED_APPS = 2000
+
+
+# ---- The Hatchling's own thread ----
+
+
+class _Worker:
+    """Runs the Hatchling's work on one thread of its own, so that a server's calls never wait for it."""
+
+    def __init__(self) -> None:
+        self._work: "collections.deque[Callable[[], None]]" = collections.deque()
+        self._to_send: "collections.OrderedDict[int, Recorder]" = collections.OrderedDict()
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._idle = threading.Event()
+        self._idle.set()
+        self._thread: Optional[threading.Thread] = None
+        self._pid: Optional[int] = None
+        self._at_exit = False
+
+    def _start(self) -> None:
+        # Called with the lock held. After a fork, the thread of the first process is not in the new one.
+        if self._thread is not None and self._thread.is_alive() and self._pid == os.getpid():
+            return
+        if self._pid is not None and self._pid != os.getpid():
+            self._work.clear()
+            self._to_send.clear()
+        self._pid = os.getpid()
+        self._thread = threading.Thread(target=self._run, name="mindthedragons", daemon=True)
+        self._thread.start()
+        if not self._at_exit:
+            self._at_exit = True
+            atexit.register(self.drain, 2.0)
+
+    def submit(self, work: Callable[[], None]) -> None:
+        """Hands over a piece of work. Fast, and never raises."""
+        try:
+            with self._lock:
+                if len(self._work) >= _MAX_WAITING_WORK:
+                    return
+                self._work.append(work)
+                self._idle.clear()
+                self._start()
+            self._wake.set()
+        except Exception:
+            pass
+
+    def send_soon(self, recorder: Recorder) -> None:
+        """Has the recorder's list sent once the work that waits is done. Fast, and never raises."""
+        try:
+            with self._lock:
+                self._to_send[id(recorder)] = recorder
+                self._idle.clear()
+                self._start()
+            self._wake.set()
+        except Exception:
+            pass
+
+    def _run(self) -> None:
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            while True:
+                with self._lock:
+                    work = self._work.popleft() if self._work else None
+                    recorder = None
+                    if work is None and self._to_send:
+                        _, recorder = self._to_send.popitem(last=False)
+                    if work is None and recorder is None:
+                        self._idle.set()
+                        break
+                try:
+                    if work is not None:
+                        work()
+                    elif recorder is not None:
+                        recorder.flush()
+                except Exception:
+                    # A problem in our code must never reach the customer's server.
+                    pass
+
+    def drain(self, timeout: float = 5.0) -> bool:
+        """Waits until the work that waits is done and sent, for at most "timeout" seconds."""
+        try:
+            return self._idle.wait(timeout)
+        except Exception:
+            return False
+
+
+_worker = _Worker()
+
+
+def flush(timeout: float = 5.0) -> bool:
+    """Waits until everything the Hatchling has noted is sent, for at most "timeout" seconds.
+
+    A server does not need it. Use it where the platform stops all work once an answer is out, or
+    at the end of a short program. Returns whether everything was sent in time. Never raises.
+    """
+    return _worker.drain(timeout)
+
+
+# ---- Settings ----
+
+
+class _Settings:
+    __slots__ = ("key", "endpoint", "tools", "path", "identify", "still_working", "never_send_values", "recorder", "known")
+
+    def __init__(self, recorder: Recorder, tools: Optional[Sequence[Dict[str, Any]]], path: Optional[str], identify: Any, still_working: Any, never_send_values: bool) -> None:
+        self.recorder = recorder
+        self.known = Tools(recorder, tools)
+        self.path = path
+        self.identify = identify
+        self.still_working = still_working
+        self.never_send_values = never_send_values
+
+
+_recorders: Dict[Tuple[str, str], Recorder] = {}
+_recorders_lock = threading.Lock()
+
+
+def _recorder_for(key: str, endpoint: str, **options: Any) -> Recorder:
+    with _recorders_lock:
+        recorder = _recorders.get((endpoint, key))
+        if recorder is None:
+            recorder = Recorder(key, endpoint, **options)
+            _recorders[(endpoint, key)] = recorder
+        return recorder
+
+
+class Seen:
+    """What the "identify" setting is given about one call. Which parts are there depends on how the server is built.
+
+    headers: the headers of the HTTP request the call came in, with names in small letters. Empty for a call that did not come over HTTP.
+    context: for a server of an MCP package, what that package passed along with the call.
+    request: the HTTP request as the server's own framework holds it, when there is one.
+    scope: for a web app that is wrapped, the ASGI scope of the request.
+    """
+
+    __slots__ = ("headers", "context", "request", "scope")
+
+    def __init__(self, headers: Optional[Dict[str, str]] = None, context: Any = None, request: Any = None, scope: Any = None) -> None:
+        self.headers = headers or {}
+        self.context = context
+        self.request = request
+        self.scope = scope
+
+
+# What a server's own code noted with identify() for the call that is under way.
+_noted: "contextvars.ContextVar[Optional[Dict[str, Any]]]" = contextvars.ContextVar("mindthedragons_noted", default=None)
+
+
+def identify(**identity: Any) -> None:
+    """Says who the call under way is for, from inside a tool: identify(user=user.id, account=account.id).
+
+    It only notes the IDs in memory. It adds no waiting and never raises. It adds to what the
+    "identify" setting says, and wins where both name the same ID. Each ID is scrambled on this
+    server before it is sent. It works on a server that was given to track(), not on a wrapped web app.
+    """
+    try:
+        note = _noted.get()
+        if note is not None:
+            note.update(identity)
+    except Exception:
+        # A problem in our code must never reach the customer's server.
+        pass
+
+
+def _who_is(settings: _Settings, seen: Seen, context: Optional[contextvars.Context], note: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Works out who a call is for: what the "identify" setting says, then what the server's code
+    noted with identify(). It runs after the answer has gone out, on the Hatchling's thread, with
+    what the request's own code could see. A setting that raises, or takes too long, says nothing."""
+    out: Optional[Dict[str, Any]] = None
+    if callable(settings.identify):
+        said: List[Any] = []
+
+        def ask() -> None:
+            try:
+                answer = context.run(settings.identify, seen) if context is not None else settings.identify(seen)
+                if inspect.isawaitable(answer):
+                    import asyncio
+
+                    answer = context.run(asyncio.run, _wait_for(answer)) if context is not None else asyncio.run(_wait_for(answer))
+                said.append(answer)
+            except Exception:
+                # Nothing is known from the setting.
+                pass
+
+        asker = threading.Thread(target=ask, name="mindthedragons-identify", daemon=True)
+        asker.start()
+        asker.join(_IDENTIFY_SECONDS)
+        if said and isinstance(said[0], dict):
+            out = dict(said[0])
+    if note:
+        out = {**(out or {}), **note}
+    return out
+
+
+async def _wait_for(answer: Any) -> Any:
+    return await answer
+
+
+def _headers_of(request: Any) -> Dict[str, str]:
+    """The two request headers that are ever read. They tell which AI app made the call."""
+    out: Dict[str, str] = {}
+    try:
+        headers = getattr(request, "headers", None)
+        if headers is None:
+            return out
+        for name in ("user-agent", "x-anthropic-client"):
+            value = headers.get(name)
+            if isinstance(value, str):
+                out[name] = value
+    except Exception:
+        pass
+    return out
+
+
+def _address_of(request: Any) -> Optional[str]:
+    try:
+        url = getattr(request, "url", None)
+        return str(url) if url is not None else None
+    except Exception:
+        return None
+
+
+def _plain(value: Any) -> Any:
+    """What an MCP package holds as its own objects, written the way MCP writes it on the wire."""
+    if value is None or isinstance(value, (dict, list, str, int, float, bool)):
+        return value
+    dump = getattr(value, "model_dump", None)
+    if callable(dump):
+        return dump(by_alias=True, mode="json", exclude_none=True)
+    if isinstance(value, collections.abc.Mapping):
+        return dict(value)
+    return None
+
+
+def _error_of(raised: BaseException) -> Dict[str, Any]:
+    """An error a server raised, the way MCP writes it on the wire: a number and a message."""
+    data = getattr(raised, "error", None)
+    code = getattr(data, "code", None)
+    message = getattr(data, "message", None)
+    if isinstance(code, int) and not isinstance(code, bool):
+        return {"code": code, "message": message if isinstance(message, str) else ""}
+    # Inputs that are not shaped the way MCP asks. The package answers this with "invalid params".
+    if type(raised).__name__ == "ValidationError":
+        return {"code": -32602, "message": ""}
+    return {"code": -32603, "message": ""}
+
+
+def _finish(
+    settings: _Settings,
+    method: str,
+    params: Any,
+    result: Any,
+    raised: Optional[BaseException],
+    started: float,
+    finished: float,
+    called_at: float,
+    request: Any,
+    client: Optional[str],
+    seen: Seen,
+    context: Optional[contextvars.Context],
+    note: Optional[Dict[str, Any]],
+) -> None:
+    """Runs on the Hatchling's thread, after the answer has been handed back."""
+    wire_params = _plain(params)
+    wire_params = wire_params if isinstance(wire_params, dict) else {}
+    wire_result = _plain(result) if raised is None else None
+    wire_result = wire_result if isinstance(wire_result, dict) else None
+    if method == "tools/list":
+        if wire_result is not None:
+            settings.known.learn(wire_params, wire_result)
+        return
+    if raised is None and wire_result is None:
+        return
+    headers = _headers_of(request)
+    seen.headers = _all_headers(request)
+    recorded = record_call(
+        settings.recorder,
+        settings.known,
+        params=wire_params,
+        result=wire_result,
+        error=_error_of(raised) if raised is not None else None,
+        duration_ms=(finished - started) * 1000,
+        called_at=datetime.fromtimestamp(called_at, timezone.utc),
+        user_agent=headers.get("user-agent"),
+        vendor_client=headers.get("x-anthropic-client"),
+        server_address=_address_of(request),
+        client=client,
+        identity=_who_is(settings, seen, context, note),
+        never_send_values=settings.never_send_values,
+        still_working=settings.still_working,
+    )
+    if recorded:
+        _worker.send_soon(settings.recorder)
+
+
+def _all_headers(request: Any) -> Dict[str, str]:
+    try:
+        headers = getattr(request, "headers", None)
+        return {str(name).lower(): str(value) for name, value in headers.items()} if headers is not None else {}
+    except Exception:
+        return {}
+
+
+# ---- A server of the official MCP package, version 2, and of FastMCP on top of it ----
+#
+# The package runs every request through a list of middleware. Ours is one more entry in that
+# list. It is given the request as MCP writes it and hands back the server's own answer.
+
+
+def _client_name(session: Any) -> Optional[str]:
+    """The name the AI app gave when it connected."""
+    try:
+        params = getattr(session, "client_params", None)
+        info = getattr(params, "client_info", None) or getattr(params, "clientInfo", None)
+        name = getattr(info, "name", None)
+        return name if isinstance(name, str) else None
+    except Exception:
+        return None
+
+
+def _middleware(settings: _Settings) -> Callable[..., Any]:
+    async def mindthedragons(ctx: Any, call_next: Any) -> Any:
+        try:
+            method = getattr(ctx, "method", None)
+            watched = method in ("tools/call", "tools/list") and getattr(ctx, "request_id", None) is not None
+        except Exception:
+            watched = False
+        if not watched:
+            return await call_next(ctx)
+        started = time.perf_counter()
+        called_at = time.time()
+        note: Dict[str, Any] = {}
+        token = _noted.set(note)
+        raised: Optional[BaseException] = None
+        result: Any = None
+        try:
+            # The server runs exactly as it would without us. If it raises, the error passes through untouched.
+            result = await call_next(ctx)
+            return result
+        except Exception as error:
+            raised = error
+            raise
+        finally:
+            finished = time.perf_counter()
+            try:
+                _noted.reset(token)
+            except Exception:
+                pass
+            try:
+                request = getattr(ctx, "request", None)
+                client = _client_name(getattr(ctx, "session", None))
+                params = getattr(ctx, "params", None)
+                seen = Seen(context=ctx, request=request)
+                context = contextvars.copy_context() if callable(settings.identify) else None
+                _worker.submit(lambda: _finish(settings, method, params, result, raised, started, finished, called_at, request, client, seen, context, note))
+            except Exception:
+                # Nothing we do may change the answer.
+                pass
+
+    return mindthedragons
+
+
+# ---- A server of the official MCP package, version 1 ----
+#
+# The package keeps one handler for each kind of request. Ours stands in front of the two for
+# tools, hands the request on as it is, and hands back the server's own answer.
+
+
+def _wrap_handler(settings: _Settings, server: Any, handler: Callable[..., Any], method: str) -> Callable[..., Any]:
+    async def mindthedragons(request: Any) -> Any:
+        started = time.perf_counter()
+        called_at = time.time()
+        note: Dict[str, Any] = {}
+        token = _noted.set(note)
+        raised: Optional[BaseException] = None
+        result: Any = None
+        try:
+            result = await handler(request)
+            return result
+        except Exception as error:
+            raised = error
+            raise
+        finally:
+            finished = time.perf_counter()
+            try:
+                _noted.reset(token)
+            except Exception:
+                pass
+            try:
+                ctx = None
+                try:
+                    ctx = server.request_context
+                except Exception:
+                    # Not inside a request: the package itself asked, for example for its list of tools.
+                    pass
+                http = getattr(ctx, "request", None)
+                client = _client_name(getattr(ctx, "session", None))
+                params = getattr(request, "params", None)
+                answer = getattr(result, "root", result)
+                seen = Seen(context=ctx, request=http)
+                context = contextvars.copy_context() if callable(settings.identify) else None
+                _worker.submit(lambda: _finish(settings, method, params, answer, raised, started, finished, called_at, http, client, seen, context, note))
+            except Exception:
+                pass
+
+    mindthedragons._mindthedragons = True  # type: ignore[attr-defined]
+    return mindthedragons
+
+
+def _track_handlers(settings: _Settings, server: Any) -> bool:
+    handlers = server.request_handlers
+    done = False
+    for kind in list(handlers):
+        method = {"CallToolRequest": "tools/call", "ListToolsRequest": "tools/list"}.get(getattr(kind, "__name__", ""))
+        if method is None or getattr(handlers[kind], "_mindthedragons", False):
+            continue
+        handlers[kind] = _wrap_handler(settings, server, handlers[kind], method)
+        done = True
+    # A tool that is added later replaces the handler. The line then has to come after the tools.
+    return done
+
+
+# ---- A web app (ASGI) ----
+#
+# Any Python web app that speaks ASGI can be wrapped: Starlette, FastAPI, or the app an MCP
+# package makes. The wrapper passes every message on as it is, and keeps hold of what went by.
+
+_apps: "collections.OrderedDict[str, str]" = collections.OrderedDict()
+_apps_lock = threading.Lock()
+
+
+class _Exchange:
+    """One HTTP request and its answer, as they went by."""
+
+    def __init__(self, settings: _Settings, scope: Any) -> None:
+        self.settings = settings
+        self.scope = scope
+        self.started = time.perf_counter()
+        self.called_at = time.time()
+        self.asked: List[bytes] = []
+        self.asked_size = 0
+        self.too_large = False
+        self.status = 0
+        self.stream = False
+        self.session = ""
+        self.answered: List[bytes] = []
+        self.answered_size = 0
+        self.lock = threading.Lock()
+        self.recorded = False
+        self.context: Optional[contextvars.Context] = None
+
+    def took(self, message: Any) -> None:
+        if message.get("type") != "http.request" or self.too_large:
+            return
+        body = message.get("body") or b""
+        self.asked_size += len(body)
+        if self.asked_size > _MAX_REQUEST_BYTES:
+            self.too_large = True
+            self.asked = []
+            return
+        if body:
+            self.asked.append(bytes(body))
+
+    def gave(self, message: Any) -> None:
+        kind = message.get("type")
+        if kind == "http.response.start":
+            self.status = int(message.get("status") or 0)
+            for name, value in message.get("headers") or []:
+                lowered = bytes(name).lower()
+                if lowered == b"content-type":
+                    self.stream = b"text/event-stream" in bytes(value).lower()
+                elif lowered == b"mcp-session-id":
+                    self.session = bytes(value).decode("latin-1")[:200]
+            return
+        if kind != "http.response.body" or self.recorded or self.too_large:
+            return
+        body = message.get("body") or b""
+        now = time.perf_counter()
+        if body and self.answered_size <= _MAX_ANSWER_BYTES:
+            self.answered_size += len(body)
+            if self.answered_size <= _MAX_ANSWER_BYTES:
+                self.answered.append(bytes(body))
+        last = not message.get("more_body", False)
+        # A server may keep a streamed answer open after the result has been sent. The call is over
+        # when the result arrives, so a piece of the stream that can hold a result is looked at then.
+        if last or (self.stream and (b'"result"' in body or b'"error"' in body)):
+            if self.context is None and callable(self.settings.identify):
+                self.context = contextvars.copy_context()
+            _worker.submit(lambda: self.look(now, last))
+
+    def done(self) -> None:
+        if not self.recorded and not self.too_large and self.status:
+            now = time.perf_counter()
+            _worker.submit(lambda: self.look(now, True))
+
+    def look(self, finished: float, last: bool) -> None:
+        """Runs on the Hatchling's thread."""
+        with self.lock:
+            if self.recorded:
+                return
+            asked = read_messages(b"".join(self.asked).decode("utf8", "replace"))
+            headers = {bytes(name).decode("latin-1").lower(): bytes(value).decode("latin-1") for name, value in self.scope.get("headers") or []}
+            _remember_app(asked, self.session)
+            sent = [m for m in asked if m.get("method") in ("tools/call", "tools/list") and m.get("id") is not None]
+            # Not a request we record, or the server refused it before any tool ran (for example, no sign-in).
+            if not sent or self.status in (401, 403):
+                self.recorded = True
+                return
+            text = b"".join(self.answered).decode("utf8", "replace")
+            answers = [m for m in (read_events(text + ("\n\n" if last else "")) if self.stream else read_messages(text)) if has_answer(m)]
+
+            def answer_to(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+                return next((a for a in answers if a.get("id") == message.get("id") and type(a.get("id")) is type(message.get("id"))), None)
+
+            if not last and not all(answer_to(m) is not None for m in sent):
+                return
+            self.recorded = True
+            # The server refused the request itself, with an HTTP status from 400 to 499. Then no
+            # tool ran. Only a message that still got an answer with its own id counts.
+            calls = [m for m in sent if answer_to(m) is not None] if 400 <= self.status < 500 else sent
+            if not calls:
+                return
+            settings = self.settings
+            host = headers.get("host", "")
+            address = f"{self.scope.get('scheme', 'http')}://{host}{self.scope.get('path', '')}" if host else None
+            client = _remembered_app(headers.get("mcp-session-id", ""))
+            identity = None
+            if any(m.get("method") == "tools/call" for m in calls):
+                identity = _who_is(settings, Seen(headers=headers, scope=self.scope), self.context, None)
+            recorded = False
+            for message in calls:
+                answer = answer_to(message) or {}
+                params = message.get("params") if isinstance(message.get("params"), dict) else {}
+                if message.get("method") == "tools/list":
+                    settings.known.learn(params, answer.get("result"))
+                    continue
+                if record_call(
+                    settings.recorder,
+                    settings.known,
+                    params=params,
+                    result=answer.get("result") if isinstance(answer.get("result"), dict) else None,
+                    error=answer.get("error") if isinstance(answer.get("error"), dict) else None,
+                    duration_ms=(finished - self.started) * 1000,
+                    called_at=datetime.fromtimestamp(self.called_at, timezone.utc),
+                    user_agent=headers.get("user-agent"),
+                    vendor_client=headers.get("x-anthropic-client"),
+                    server_address=address,
+                    client=client,
+                    identity=identity,
+                    never_send_values=settings.never_send_values,
+                    still_working=settings.still_working,
+                ):
+                    recorded = True
+            if recorded:
+                _worker.send_soon(settings.recorder)
+
+
+def _remember_app(asked: List[Dict[str, Any]], session: str) -> None:
+    """An AI app says its name once, when it connects. It is kept under the ID the server gave the connection."""
+    if not session:
+        return
+    for message in asked:
+        if message.get("method") != "initialize" or not isinstance(message.get("params"), dict):
+            continue
+        info = message["params"].get("clientInfo")
+        name = info.get("name") if isinstance(info, dict) else None
+        if isinstance(name, str):
+            with _apps_lock:
+                _apps[session] = name[:200]
+                _apps.move_to_end(session)
+                while len(_apps) > _MAX_REMEMBERED_APPS:
+                    _apps.popitem(last=False)
+
+
+def _remembered_app(session: str) -> Optional[str]:
+    if not session:
+        return None
+    with _apps_lock:
+        return _apps.get(session[:200])
+
+
+class _TrackedApp:
+    """A web app with the Hatchling listening. It behaves exactly like the app it wraps."""
+
+    def __init__(self, app: Any, settings: _Settings) -> None:
+        self._mindthedragons_app = app
+        self._mindthedragons_settings = settings
+
+    def __getattr__(self, name: str) -> Any:
+        # Everything else the app has stays reachable, such as its routes and its state.
+        return getattr(self._mindthedragons_app, name)
+
+    def _watched(self, scope: Any) -> bool:
+        if scope.get("type") != "http" or scope.get("method") != "POST":
+            return False
+        headers = {bytes(name).lower(): bytes(value) for name, value in scope.get("headers") or []}
+        if b"application/json" not in headers.get(b"content-type", b"").lower():
+            return False
+        path = scope.get("path") or ""
+        wanted = self._mindthedragons_settings.path
+        if wanted is not None:
+            return path == wanted
+        return path.rstrip("/").endswith("/mcp") or b"mcp-method" in headers or b"mcp-protocol-version" in headers
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        app = self._mindthedragons_app
+        try:
+            exchange = _Exchange(self._mindthedragons_settings, scope) if self._watched(scope) else None
+        except Exception:
+            exchange = None
+        if exchange is None:
+            await app(scope, receive, send)
+            return
+
+        async def receive_and_keep() -> Any:
+            message = await receive()
+            try:
+                exchange.took(message)
+            except Exception:
+                # Nothing we do may keep the message from the server.
+                pass
+            return message
+
+        async def send_and_keep(message: Any) -> None:
+            # The answer goes out first.
+            await send(message)
+            try:
+                exchange.gave(message)
+            except Exception:
+                # Nothing we do may change the answer.
+                pass
+
+        try:
+            await app(scope, receive_and_keep, send_and_keep)
+        finally:
+            try:
+                exchange.done()
+            except Exception:
+                pass
+
+
+# ---- The one line ----
+
+_watched: "set[int]" = set()
+
+
+def track(
+    server: Any,
+    *,
+    key: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    tools: Optional[Sequence[Dict[str, Any]]] = None,
+    path: Optional[str] = None,
+    identify: Optional[Callable[[Seen], Any]] = None,
+    id_secret: Optional[str] = None,
+    still_working: Optional[Callable[[Dict[str, Any], str], Any]] = None,
+    never_send_values: bool = False,
+    never_send_real_ids: bool = False,
+    never_send_address: bool = False,
+    timeout: float = 10.0,
+) -> Any:
+    """Tracks an MCP server. Give it one of these, and it hands the same kind of thing back:
+
+    1. A server of the official MCP package for Python or of FastMCP, after its tools are added.
+       The same server is handed back.
+    2. A web app (ASGI), such as the app an MCP package makes, or a Starlette or FastAPI app.
+       A wrapped app is handed back. Use that one from then on.
+
+    Use one form for a server, never both: otherwise every call is recorded twice.
+    With no key or no endpoint it does nothing at all.
+    """
+    try:
+        if not key or not endpoint or not isinstance(key, str) or not isinstance(endpoint, str):
+            return server
+        recorder = _recorder_for(
+            key,
+            endpoint,
+            timeout=timeout,
+            never_send_values=never_send_values,
+            id_secret=id_secret,
+            never_send_real_ids=never_send_real_ids,
+            never_send_address=never_send_address,
+        )
+        settings = _Settings(recorder, tools, path, identify, still_working, bool(never_send_values))
+        for target in (server, getattr(server, "_mcp_server", None), getattr(server, "_lowlevel_server", None)):
+            if target is None:
+                continue
+            if id(target) in _watched:
+                return server
+            if isinstance(getattr(target, "request_handlers", None), dict):
+                # The official package, version 1: one handler for each kind of request.
+                if _track_handlers(settings, target):
+                    _watched.add(id(target))
+                return server
+            chain = getattr(target, "middleware", None)
+            if isinstance(chain, list) and any(kind.__module__.startswith("mcp.server.lowlevel") for kind in type(target).__mro__):
+                # The official package, version 2, and FastMCP on top of it: a list of middleware.
+                chain.append(_middleware(settings))
+                _watched.add(id(target))
+                return server
+        if isinstance(getattr(server, "middleware", None), list) and type(server).__module__.startswith("mcp."):
+            server.middleware.append(_middleware(settings))
+            _watched.add(id(server))
+            return server
+        if callable(server) and not isinstance(server, _TrackedApp):
+            return _TrackedApp(server, settings)
+    except Exception:
+        # A problem in our code must never reach the customer's server.
+        pass
+    return server
+
+
+class _OwnRecorder(Recorder):
+    """The recorder a server's own code uses: what it records is sent in the background."""
+
+    def record(self, call: Optional[Dict[str, Any]] = None, **facts: Any) -> None:
+        super().record(call, **facts)
+        _worker.send_soon(self)
+
+
+def create_recorder(
+    *,
+    key: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    tools: Optional[Sequence[Dict[str, Any]]] = None,
+    id_secret: Optional[str] = None,
+    never_send_values: bool = False,
+    never_send_real_ids: bool = False,
+    never_send_address: bool = False,
+    timeout: float = 10.0,
+) -> Recorder:
+    """For a server the one line does not cover: a recorder that your own code tells about each tool call.
+
+        recorder = create_recorder(key=..., endpoint=..., tools=tools)
+        recorder.record(tool="list_sightings", outcome="success", duration_ms=12)
+
+    record() only adds to a list in memory. Sending happens in the background. With no key or no
+    endpoint it does nothing.
+    """
+    return _OwnRecorder(
+        key or "",
+        endpoint or "",
+        tools=tools,
+        timeout=timeout,
+        never_send_values=never_send_values,
+        id_secret=id_secret,
+        never_send_real_ids=never_send_real_ids,
+        never_send_address=never_send_address,
+    )

@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mindthedragons"
+dynamic = ["version"]
+description = "The Mind the Dragons Hatchling for Python. It shows the owner of an MCP server how AI apps use its tools."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["mcp", "model-context-protocol", "mcp-server", "analytics", "ai-agents", "fastmcp"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://mindthedragons.com"
+Repository = "https://github.com/mind-the-dragons/mindthedragons-python"
+Issues = "https://github.com/mind-the-dragons/mindthedragons-python/issues"
+
+[tool.hatch.version]
+path = "src/mindthedragons/_recorder.py"
+pattern = 'SDK_VERSION = "(?P<version>[^"]+)"'
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mindthedragons"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "README.md", "CHANGELOG.md", "LICENSE"]
