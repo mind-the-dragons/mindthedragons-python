@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.25"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
@@ -28,6 +28,7 @@ classifiers = [
 Homepage = "https://mindthedragons.com"
 Repository = "https://github.com/mind-the-dragons/mindthedragons-python"
 Issues = "https://github.com/mind-the-dragons/mindthedragons-python/issues"
+Changelog = "https://github.com/mind-the-dragons/mindthedragons-python/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
 path = "src/mindthedragons/_recorder.py"
