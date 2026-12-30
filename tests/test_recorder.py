@@ -1,5 +1,8 @@
 # The recorder: what it keeps, what it sends, and what it never sends.
 import json
+import socket
+import threading
+import time
 import unittest
 
 import mindthedragons._recorder as _memory_for_tests
@@ -11,6 +14,8 @@ _memory_for_tests.memory_folder = lambda _folder=tempfile.mkdtemp(prefix="mindth
 from datetime import datetime, timezone
 
 from mindthedragons import Recorder
+from mindthedragons import _recorder as _recorder_module
+from mindthedragons._observe import check_arguments
 from mindthedragons._recorder import SDK, SDK_VERSION, tool_version
 
 TOOL = {
@@ -238,6 +243,59 @@ class What_it_sends(unittest.TestCase):
         for request in sink.requests:
             self.assertEqual(request["body"]["records"][0]["type"], "tool_definition")
             self.assertLessEqual(len(request["body"]["records"]), 201)
+
+
+class What_must_never_go_on_for_long(unittest.TestCase):
+    def test_a_service_that_answers_very_slowly_is_given_up_on_in_time(self):
+        stop = threading.Event()
+        listening = socket.create_server(("127.0.0.1", 0))
+
+        def serve():
+            connection, _ = listening.accept()
+            with connection:
+                connection.recv(65536)
+                try:
+                    # One character at a time: no single wait on the network is ever too long.
+                    for piece in b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"x" * 1000:
+                        if stop.wait(0.05):
+                            return
+                        connection.sendall(bytes([piece]))
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        started = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            _recorder_module._default_send("GET", f"http://127.0.0.1:{listening.getsockname()[1]}/", {}, None, 0.4)
+        self.assertLess(time.monotonic() - started, 1.5)
+        stop.set()
+        listening.close()
+
+    def test_a_pattern_that_could_take_long_is_not_run_and_an_ordinary_one_is(self):
+        def reason(pattern, value):
+            wrong = check_arguments({"type": "object", "properties": {"a": {"type": "string", "pattern": pattern}}}, {"a": value})
+            return wrong[0]["reason"] if wrong else None
+
+        long = "a" * 250 + "!"
+        started = time.monotonic()
+        for slow in ["^(a+)+$", "^(a|a)*$", "a*a*a*a*b", "a?" * 40 + "b", "(a|a)" * 40 + "b", "^(?=a+)a+a+b", "(a*)\\1b", "[a-z]+[a-z]{1,200}[a-z]{1,200}b", "^" + "(a?)?" * 12 + "b", "^" + "a{0,3}" * 20 + "b"]:
+            self.assertIsNone(reason(slow, long), slow)
+        self.assertLess(time.monotonic() - started, 0.2)
+        for plain, good, bad in [("^[A-Z]{3}-\\d+$", "ABC-12", "abc"), ("^(red|green)$", "red", "blue"), ("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$", "a@b.example", "a"), ("^https?://", "http://a", "ftp://a"), ("^\\d{4}(-\\d{2})?$", "2026-12", "2026-1"), ("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$", "10.0.0.1", "10.0.0")]:
+            self.assertEqual((reason(plain, good), reason(plain, bad)), (None, "wrong_format"), plain)
+
+    def test_what_a_second_server_rules_out_counts_at_once_also_for_what_waits(self):
+        sink = Sink({"settings": {"values": {"list_sightings": {"start_date": "all"}}, "errors": "message"}})
+        recorder = sink.recorder(tools=[TOOL])
+        recorder.refresh()
+        recorder.record(tool="list_sightings", outcome="error", inputs={"start_date": "2026-01-02"}, error_text="closed today", server_address="https://mcp.acme.com/mcp")
+        recorder.restrict(never_send_values=True, never_send_address=True)
+        recorder.restrict()
+        recorder.flush()
+        self.assertEqual(len(sink.records("tool_call")), 1)
+        self.assertNotIn("2026-01-02", sink.text())
+        self.assertNotIn("closed today", sink.text())
+        self.assertNotIn("X-MTD-Address", sink.requests[-1]["headers"])
 
 
 if __name__ == "__main__":

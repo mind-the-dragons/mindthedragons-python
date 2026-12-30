@@ -1,7 +1,12 @@
 # The one line on a web app (ASGI): any Python web server, with or without an MCP package.
 import asyncio
+import gc
+import gzip
 import json
+import threading
+import time
 import unittest
+import zlib
 
 import mindthedragons._recorder as _memory_for_tests
 
@@ -10,7 +15,7 @@ import tempfile
 
 _memory_for_tests.memory_folder = lambda _folder=tempfile.mkdtemp(prefix="mindthedragons-test"): _folder
 
-from mindthedragons import _recorder, flush, track
+from mindthedragons import _recorder, _track, flush, track
 
 TOOLS = [{"name": "list_sightings", "inputSchema": {"type": "object", "properties": {"start_date": {"type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$"}, "limit": {"type": "integer", "maximum": 50}}, "required": ["start_date"]}}]
 
@@ -384,6 +389,89 @@ class The_switches_on_a_wrapped_web_app(A_wrapped_web_app):
         again = track(app(), **given)
         status, body = self.run_calls(again, [LIST])[0]
         self.assertIn(MISSING_TOOL, [tool["name"] for tool in message_in(body)["result"]["tools"]])
+
+
+class Under_load_and_in_other_shapes(unittest.TestCase):
+    def answers(self, body, *headers):
+        async def server(scope, receive, send):
+            while (await receive()).get("more_body"):
+                pass
+            await send({"type": "http.response.start", "status": 200, "headers": list(headers)})
+            await send({"type": "http.response.body", "body": body})
+
+        return server
+
+    def test_an_answer_packed_with_gzip_or_deflate_goes_out_untouched_and_its_outcome_is_recorded(self):
+        plain = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": []}}).encode()
+        bare = zlib.compressobj(wbits=-15)
+        cases = [
+            (b"gzip", b"application/json", gzip.compress(plain), "success"),
+            (b"deflate", b"application/json", zlib.compress(plain), "success"),
+            (b"deflate", b"application/json", bare.compress(plain) + bare.flush(), "success"),
+            (b"gzip", b"text/event-stream", gzip.compress(b"data: " + plain + b"\n\n"), "success"),
+            (b"gzip", b"application/json", gzip.compress(plain)[:20], "unknown"),
+            (b"gzip", b"application/json", gzip.compress(b" " * 50_000_000 + plain), "unknown"),
+            (b"br", b"application/json", b"\x01\x02\x03", "unknown"),
+        ]
+        for encoding, kind, body, outcome in cases:
+            sink = Sink()
+            tracked = track(self.answers(body, (b"content-type", kind), (b"content-encoding", encoding)), tools=TOOLS, **settings(sink))
+            self.assertEqual(asyncio.run(post(tracked, call({"start_date": "2026-01-02"})))[1], body)
+            self.assertTrue(flush())
+            self.assertEqual([one["outcome"] for one in sink.calls()], [outcome], (encoding, kind))
+
+    def test_what_waits_has_a_limit_in_bytes_and_a_call_there_is_no_room_for_is_counted(self):
+        worker = _track._Worker()
+        hold = threading.Event()
+        worker.submit(hold.wait)
+        time.sleep(0.05)
+        megabyte = 1024 * 1024
+        taken = [worker.submit(lambda: None, 5 * megabyte) for _ in range(10)]
+        self.assertEqual(taken.count(True), 6)
+        hold.set()
+        self.assertTrue(worker.drain())
+        self.assertTrue(worker.submit(lambda: None, 5 * megabyte))
+
+        sink = Sink()
+        given = settings(sink)
+        tracked = track(app(), tools=TOOLS, **given)
+        before, _track._worker = _track._worker, worker
+        try:
+            worker.submit = lambda work, size=0: False
+            self.assertEqual(asyncio.run(post(tracked, call({"start_date": "2026-01-02"})))[0], 200)
+            asyncio.run(post(tracked, LIST))
+        finally:
+            _track._worker = before
+        self.assertEqual(tracked._mindthedragons_settings.recorder.dropped(), 1)
+
+    def test_a_new_server_is_tracked_also_when_it_takes_the_place_of_one_that_is_gone(self):
+        Lowlevel = type("Server", (), {"__module__": "mcp.server.lowlevel.server", "__init__": lambda self: setattr(self, "middleware", [])})
+        given = settings(Sink())
+        for _ in range(50):
+            server = Lowlevel()
+            track(server, **given)
+            track(server, **given)
+            self.assertEqual(len(server.middleware), 1)
+        del server
+        gc.collect()
+        self.assertEqual([known for known in _track._watched.values() if type(known()) is Lowlevel], [])
+
+        # An object nothing can point at without keeping it carries a mark.
+        Slotted = type("Server", (), {"__module__": "mcp.server.lowlevel.server", "__slots__": ("middleware", "_mindthedragons_watched")})
+        server = Slotted()
+        server.middleware = []
+        track(server, **given)
+        track(server, **given)
+        self.assertEqual(len(server.middleware), 1)
+
+    def test_two_servers_with_the_same_key_follow_the_strictest_of_the_two_and_another_id_secret_is_another_recorder(self):
+        given = settings(Sink())
+        first = track(app(), **given)._mindthedragons_settings.recorder
+        second = track(app(), never_send_values=True, never_send_real_ids=True, never_send_address=True, **given)._mindthedragons_settings.recorder
+        track(app(), **given)
+        self.assertIs(first, second)
+        self.assertEqual((first._no_values, first._no_real_ids, first._no_address), (True, True, True))
+        self.assertIsNot(track(app(), id_secret="another", **given)._mindthedragons_settings.recorder, first)
 
 
 if __name__ == "__main__":

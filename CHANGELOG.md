@@ -1,5 +1,15 @@
 # Changes
 
+## 0.3.1
+
+- Sending gives up in time, also when the answer of our service arrives very slowly.
+- The outcome of a call is now also recorded when your server packs its answers with gzip or deflate itself.
+- A server made after another one was thrown away is always tracked.
+- What waits to be looked at now also has a limit in size (32 MB), so a rush of large answers cannot fill your server's memory. Calls past that are not recorded.
+- A pattern in a tool's definition that could take long to check is no longer run.
+- An email address, a phone number or a card number is now also recognised when it is written with full-width letters, Arabic digits, other kinds of dashes or characters nobody sees. Bank account numbers are left out too.
+- Two servers in one program that use the same key follow the strictest settings of the two: what one of them never sends (`never_send_values`, `never_send_real_ids`, `never_send_address`) is not sent for the other either.
+
 ## 0.3.0
 
 - The switches in the app that add an input or a tool now also work on a wrapped web app.

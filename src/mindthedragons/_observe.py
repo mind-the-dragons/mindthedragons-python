@@ -178,15 +178,34 @@ def _task_outcome(result: Dict[str, Any]) -> Optional[str]:
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}\Z")
 _DATE_TIME = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})\Z")
 # A pattern of a tool's definition is run only when it cannot take long, whatever an agent sends:
-# no group that repeats, nothing that looks back or ahead, and a few open-ended repeats at most.
-_REPEATED_GROUP = re.compile(r"\)\s*(?:[*+?]|\{[0-9]*,?[0-9]*\})")
-_LOOKS_AROUND = re.compile(r"\(\?[=!<]|\\[1-9]|\(\?P=")
-_OPEN_REPEAT = re.compile(r"(?<!\\)(?:[*+]|\{[0-9]+,\})")
+# no group that repeats, nothing that looks back or ahead, and not too many ways to match
+# the same text.
+_LOOKS_BACK = re.compile(r"\\[1-9]")
+# What is escaped, and what stands between square brackets, matches one character.
+_ONE_CHARACTER = re.compile(r"\\.|\[(?:\\.|[^\]\\])*\]", re.DOTALL)
+_NOT_GREEDY = re.compile(r"([*+?}])\?")
+_SPECIAL_GROUP = re.compile(r"\(\?|\)\s*[*+{]")
+_REPEATS = re.compile(r"[*+?]|\{([0-9]*),([0-9]*)\}")
 _MAX_PATTERN_VALUE = 256
+# The most work a pattern may take: three parts of open length, or many short ones.
+_MAX_PATTERN_WORK = _MAX_PATTERN_VALUE**3
 
 
 def _pattern_is_quick(pattern: str) -> bool:
-    return len(pattern) <= 200 and not _REPEATED_GROUP.search(pattern) and not _LOOKS_AROUND.search(pattern) and len(_OPEN_REPEAT.findall(pattern)) <= 3
+    if len(pattern) > 200 or _LOOKS_BACK.search(pattern):
+        return False
+    shape = _NOT_GREEDY.sub(r"\1", _ONE_CHARACTER.sub("x", pattern).replace("(?:", "("))
+    if _SPECIAL_GROUP.search(shape):
+        return False
+    choices = shape.count("|") + 1
+    work = choices ** (2 * max(shape.count("("), 1))
+    # A pattern that may start anywhere in the value is tried at each place.
+    if choices > 1 or not shape.startswith("^"):
+        work *= _MAX_PATTERN_VALUE
+    for part in _REPEATS.finditer(shape):
+        lengths = 2 if part[0] == "?" else int(part[2]) - int(part[1] or 0) + 1 if part[2] else _MAX_PATTERN_VALUE
+        work *= min(lengths**2, _MAX_PATTERN_VALUE)
+    return work <= _MAX_PATTERN_WORK
 
 
 def _type_of(value: Any) -> str:

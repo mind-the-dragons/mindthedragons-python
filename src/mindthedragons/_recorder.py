@@ -57,7 +57,7 @@ from ._filters import (
 # in the header "X-MTD-SDK", so that Mind the Dragons can see which servers run an old version.
 # It says nothing about the customer's server. Raise the version with every change to the code.
 SDK = "hatchling-python"
-SDK_VERSION = "0.3.0"
+SDK_VERSION = "0.3.1"
 
 OUTCOMES = ("success", "pending", "input_required", "invalid_arguments", "error", "timeout", "cancelled", "unknown")
 FAILURE_KINDS = ("validation", "permission", "timeout", "rate_limited", "upstream_4xx", "upstream_5xx", "cancelled", "internal")
@@ -98,13 +98,56 @@ _SPACE_LIKE = re.compile("[\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200b\u2028\u
 Send = Callable[[str, str, Dict[str, str], Optional[bytes], float], Tuple[int, Optional[bytes]]]
 
 
+# Requests that took too long and were left behind. They end by themselves.
+_left_behind: List[threading.Thread] = []
+_MAX_LEFT_BEHIND = 4
+
+
 def _default_send(method: str, address: str, headers: Dict[str, str], body: Optional[bytes], timeout: float) -> Tuple[int, Optional[bytes]]:
-    """Sends one request with what comes with Python. Returns the status and at most 64 KB of the answer."""
+    """Sends one request, and gives up after "timeout" seconds in all, however slowly the answer
+    comes in. Python itself only limits each wait on the network, so the request gets a thread of
+    its own. Returns the status and at most 64 KB of the answer."""
+    _left_behind[:] = [one for one in _left_behind if one.is_alive()]
+    if len(_left_behind) >= _MAX_LEFT_BEHIND:
+        raise TimeoutError("earlier requests are still open")
+    out: List[Any] = []
+
+    def run() -> None:
+        try:
+            out.append(_send_once(method, address, headers, body, timeout))
+        except Exception as error:
+            out.append(error)
+
+    sender = threading.Thread(target=run, name="mindthedragons-send", daemon=True)
+    try:
+        sender.start()
+    except RuntimeError:
+        # A program that is ending may not start a thread any more.
+        return _send_once(method, address, headers, body, timeout)
+    sender.join(timeout)
+    if not out:
+        _left_behind.append(sender)
+        raise TimeoutError("the service took too long")
+    if isinstance(out[0], Exception):
+        raise out[0]
+    return out[0]
+
+
+def _send_once(method: str, address: str, headers: Dict[str, str], body: Optional[bytes], timeout: float) -> Tuple[int, Optional[bytes]]:
+    """Sends one request with what comes with Python."""
+    deadline = time.monotonic() + timeout
     request = urllib.request.Request(address, data=body, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            read = response.read(_MAX_ANSWER_BYTES + 1)
-            return response.status, (read if len(read) <= _MAX_ANSWER_BYTES else None)
+            read = bytearray()
+            while len(read) <= _MAX_ANSWER_BYTES:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("the service took too long")
+                piece = response.read1(16 * 1024)
+                if not piece:
+                    break
+                read += piece
+            return response.status, (bytes(read) if len(read) <= _MAX_ANSWER_BYTES else None)
     except urllib.error.HTTPError as refused:
         try:
             refused.close()
@@ -349,6 +392,21 @@ class Recorder:
     def dropped(self) -> int:
         """How many records were given up on since the start."""
         return self._dropped
+
+    def lost(self) -> None:
+        """Notes one call that was given up on before it got here. Never raises."""
+        with self._lock:
+            self._dropped += 1
+
+    def restrict(self, never_send_values: Any = False, never_send_real_ids: Any = False, never_send_address: Any = False) -> None:
+        """For a second server that is given to the one line with the same key: what either one
+        says is never sent is never sent for both, from now on. Nothing is ever allowed again here."""
+        with self._lock:
+            self._no_values = self._no_values or bool(never_send_values)
+            self._no_real_ids = self._no_real_ids or bool(never_send_real_ids)
+            self._no_address = self._no_address or bool(never_send_address)
+            if self._no_address:
+                self._reached_at = None
 
     def paused(self) -> bool:
         """Whether the service has paused this server: its plan takes no more records for now."""
@@ -709,7 +767,7 @@ class Recorder:
         rejected because of it. Nothing is sent on what the service said a while ago. Each value
         goes through the filter for secrets."""
         out: List[Dict[str, Any]] = []
-        if not item.given or not self._settings_are_fresh():
+        if self._no_values or not item.given or not self._settings_are_fresh():
             return out
         modes = self._turned_on.get(item.tool)
         if not modes:
@@ -869,7 +927,7 @@ class Recorder:
             if not self._settings_are_fresh() and self._now() - self._ask_failed_at >= _ASK_EVERY_MS and wanted:
                 self._asked_at = self._now()
                 self._ask(min(self._timeout * 1000, _ASK_BEFORE_SENDING_MS))
-            fresh = self._settings_are_fresh()
+            fresh = self._settings_are_fresh() and not self._no_values
             with_intent = self._intent_on and fresh
             with_model = self._model_on and fresh
             with_like = self._like_on and fresh

@@ -93,6 +93,11 @@ def private_name(name: str) -> bool:
 # Control characters and every kind of space become one plain space, so the patterns below only ever meet " ".
 _SPACE_LIKE = re.compile("[\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]+")
 _FULL_WIDTH = re.compile("[\uff01-\uff5e]")
+# Characters nobody sees.
+_UNSEEN = re.compile("[\u00ad\u200b\u2060\ufeff]")
+_ARABIC_DIGIT = re.compile("[\u0660-\u0669\u06f0-\u06f9]")
+# The other hyphens and dashes. They are read as the ordinary hyphen.
+_HYPHEN_LIKE = re.compile("[\u2010-\u2015\u2212]")
 
 # A name and password inside an address: "postgres://admin:hunter2@db".
 _ADDRESS_WITH_PASSWORD = re.compile(r"[a-z][a-z0-9+.-]*://[^ /@:]+:[^ /@]+@", _I)
@@ -219,6 +224,16 @@ def _narrow(found: "re.Match[str]") -> str:
     return chr(ord(found.group(0)) - 0xFEE0)
 
 
+def _plain_characters(text: str) -> str:
+    """Writes a text the way the patterns expect it, so that a number or an address cannot pass
+    because of the characters it is written with: full-width letters, signs and digits and Arabic
+    digits become the ordinary ones, every hyphen and dash becomes "-", and characters that nobody
+    sees are left out."""
+    text = _FULL_WIDTH.sub(_narrow, _UNSEEN.sub("", text))
+    text = _ARABIC_DIGIT.sub(lambda found: str(ord(found.group(0)) & 0xF), text)
+    return _HYPHEN_LIKE.sub("-", text)
+
+
 def _replace_link(found: "re.Match[str]") -> str:
     beginning, rest = found.group(1), found.group(2)
     return _clean_link(beginning, rest) if "://" in beginning else _clean_link("", beginning + rest)
@@ -264,9 +279,7 @@ def safe_value(name: str, value: Any) -> Optional[str]:
             written = number_text(value)
         else:
             return None
-        text = _first_characters(written)
-        # Full-width letters and digits are read as the ordinary ones.
-        text = _FULL_WIDTH.sub(_narrow, text)
+        text = _plain_characters(_first_characters(written))
         text = _SPACE_LIKE.sub(" ", text).strip(" ")
         if text == "":
             return None
@@ -285,6 +298,7 @@ def safe_value(name: str, value: Any) -> Optional[str]:
         # What passed the rules above can still be a sign-in made of plain letters.
         text = _SIGN_IN_HEADER.sub(_replace_sign_in, text)
         text = _GIVEN_SECRET.sub(lambda found: found.group(1) + "=" + _LEFT_OUT, text)
+        text = _BANK_ACCOUNT.sub("[number]", text)
         text = _EMAIL.sub("[email]", text)
         text = _SOCIAL_SECURITY_NUMBER.sub("[number]", text)
         text = _LONG_NUMBER.sub(_replace_long_number, text)
@@ -326,8 +340,7 @@ def safe_reason(reason: Any) -> Optional[str]:
     try:
         if not isinstance(reason, str):
             return None
-        text = _first_characters(reason)
-        text = _FULL_WIDTH.sub(_narrow, text)
+        text = _plain_characters(_first_characters(reason))
         text = _DIRECTION_MARKS.sub("", text)
         text = _SPACE_LIKE.sub(" ", text).strip(" ")
         for found in _NAMED_SECRET.finditer(text):
@@ -348,7 +361,6 @@ def safe_reason(reason: Any) -> Optional[str]:
 _MAX_MODEL_NAME = 64
 _MAX_MODEL_WORDS = 4
 _MODEL_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._:/()-]*$")
-_HYPHEN_LIKE = re.compile("[\u2010-\u2015\u2212]")
 _MODEL_DATE = re.compile(_WB + r"20[0-9]{2}-?(0[1-9]|1[0-2])-?(0[1-9]|[12][0-9]|3[01])" + _WB)
 _NUMBER_GOES_ON = re.compile(r"^[ ._:/()-]*[0-9]")
 _DIGIT_RUN = re.compile(r"[0-9][0-9 ._:/()-]*")

@@ -30,6 +30,8 @@ import inspect
 import os
 import threading
 import time
+import weakref
+import zlib
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -48,6 +50,8 @@ _MAX_SWITCH_REQUEST = 1024 * 1024
 _IDENTIFY_SECONDS = 2.0
 # At most this many pieces of work wait for the Hatchling's thread. Past that, new ones are dropped.
 _MAX_WAITING_WORK = 2000
+# What waits holds on to what was asked and answered. Together that may be this much.
+_MAX_WAITING_BYTES = 32 * 1024 * 1024
 # How many connections' AI app names are remembered, for servers reached over HTTP.
 _MAX_REMEMBERED_APPS = 2000
 
@@ -59,7 +63,8 @@ class _Worker:
     """Runs the Hatchling's work on one thread of its own, so that a server's calls never wait for it."""
 
     def __init__(self) -> None:
-        self._work: "collections.deque[Callable[[], None]]" = collections.deque()
+        self._work: "collections.deque[Tuple[Callable[[], None], int]]" = collections.deque()
+        self._waiting_bytes = 0
         self._to_send: "collections.OrderedDict[int, Recorder]" = collections.OrderedDict()
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -75,6 +80,7 @@ class _Worker:
             return
         if self._pid is not None and self._pid != os.getpid():
             self._work.clear()
+            self._waiting_bytes = 0
             self._to_send.clear()
         self._pid = os.getpid()
         self._thread = threading.Thread(target=self._run, name="mindthedragons", daemon=True)
@@ -83,18 +89,24 @@ class _Worker:
             self._at_exit = True
             atexit.register(self.drain, 2.0)
 
-    def submit(self, work: Callable[[], None]) -> None:
-        """Hands over a piece of work. Fast, and never raises."""
+    def submit(self, work: Callable[[], None], size: int = 0) -> bool:
+        """Hands over a piece of work, and how many bytes it holds on to. Fast, and never raises.
+        Returns False when too much waits already: the work is then not done."""
         try:
             with self._lock:
-                if len(self._work) >= _MAX_WAITING_WORK:
-                    return
-                self._work.append(work)
+                if self._pid != os.getpid():
+                    # What waited before a fork is the work of the first process.
+                    self._start()
+                if len(self._work) >= _MAX_WAITING_WORK or (self._work and self._waiting_bytes + size > _MAX_WAITING_BYTES):
+                    return False
+                self._work.append((work, size))
+                self._waiting_bytes += size
                 self._idle.clear()
                 self._start()
             self._wake.set()
+            return True
         except Exception:
-            pass
+            return False
 
     def send_soon(self, recorder: Recorder) -> None:
         """Has the recorder's list sent once the work that waits is done. Fast, and never raises."""
@@ -113,7 +125,8 @@ class _Worker:
             self._wake.clear()
             while True:
                 with self._lock:
-                    work = self._work.popleft() if self._work else None
+                    work, size = self._work.popleft() if self._work else (None, 0)
+                    self._waiting_bytes -= size
                     recorder = None
                     if work is None and self._to_send:
                         _, recorder = self._to_send.popitem(last=False)
@@ -187,16 +200,20 @@ class _Settings:
         return self.recorder.missing_known_off() if report["kind"] == "missing" else self.recorder.feedback_known_off()
 
 
-_recorders: Dict[Tuple[str, str], Recorder] = {}
+_recorders: Dict[Tuple[str, str, Optional[str]], Recorder] = {}
 _recorders_lock = threading.Lock()
 
 
-def _recorder_for(key: str, endpoint: str, **options: Any) -> Recorder:
+def _recorder_for(key: str, endpoint: str, id_secret: Optional[str], never: Dict[str, Any], timeout: float) -> Recorder:
+    """Two servers with the same key share a recorder, unless their ID secrets differ. What either one never sends is not sent for both."""
+    secret = id_secret if isinstance(id_secret, str) and id_secret != "" else None
     with _recorders_lock:
-        recorder = _recorders.get((endpoint, key))
+        recorder = _recorders.get((endpoint, key, secret))
         if recorder is None:
-            recorder = Recorder(key, endpoint, **options)
-            _recorders[(endpoint, key)] = recorder
+            recorder = Recorder(key, endpoint, timeout=timeout, id_secret=secret, **never)
+            _recorders[(endpoint, key, secret)] = recorder
+        else:
+            recorder.restrict(**never)
         return recorder
 
 
@@ -319,6 +336,41 @@ def _error_of(raised: BaseException) -> Dict[str, Any]:
     if type(raised).__name__ == "ValidationError":
         return {"code": -32602, "message": ""}
     return {"code": -32603, "message": ""}
+
+
+def _size_of(value: Any) -> int:
+    """About how much memory something holds on to. It looks at a few parts of each list and object, so it takes no time worth naming."""
+    left = [200]
+
+    def look(part: Any, depth: int) -> int:
+        left[0] -= 1
+        if isinstance(part, (str, bytes)):
+            return 64 + len(part)
+        if part is None or isinstance(part, (bool, int, float)) or depth > 8 or left[0] <= 0:
+            return 64
+        if isinstance(part, (list, tuple)):
+            some = part[:8]
+            return 64 + (sum(look(one, depth + 1) for one in some) * len(part) // len(some) if some else 0)
+        held = part if isinstance(part, dict) else getattr(part, "__dict__", None)
+        if not isinstance(held, dict):
+            return 64
+        total = 64
+        for at, one in enumerate(held.values()):
+            if at >= 16:
+                return total * len(held) // 16
+            total += look(one, depth + 1)
+        return total
+
+    try:
+        return look(value, 0)
+    except Exception:
+        return 64
+
+
+def _hand_over(settings: _Settings, method: str, params: Any, result: Any, work: Callable[[], None]) -> None:
+    """Has a finished request looked at on the Hatchling's thread. A call there is no room for is counted as given up on."""
+    if not _worker.submit(work, _size_of(params) + _size_of(result)) and method == "tools/call":
+        settings.recorder.lost()
 
 
 def _finish(
@@ -489,7 +541,7 @@ def _middleware(settings: _Settings) -> Callable[..., Any]:
                 client = _client_name(getattr(ctx, "session", None))
                 seen = Seen(context=ctx, request=request)
                 context = contextvars.copy_context() if callable(settings.identify) else None
-                _worker.submit(lambda: _finish(settings, method, params, result, raised, started, finished, called_at, request, client, seen, context, note, taken, report if told else None))
+                _hand_over(settings, method, params, result, lambda: _finish(settings, method, params, result, raised, started, finished, called_at, request, client, seen, context, note, taken, report if told else None))
             except Exception:
                 # Nothing we do may change the answer.
                 pass
@@ -581,7 +633,7 @@ def _wrap_handler(settings: _Settings, server: Any, handler: Callable[..., Any],
                 answer = getattr(result, "root", result)
                 seen = Seen(context=ctx, request=http)
                 context = contextvars.copy_context() if callable(settings.identify) else None
-                _worker.submit(lambda: _finish(settings, method, params, answer, raised, started, finished, called_at, http, client, seen, context, note, taken, report if told else None))
+                _hand_over(settings, method, params, answer, lambda: _finish(settings, method, params, answer, raised, started, finished, called_at, http, client, seen, context, note, taken, report if told else None))
             except Exception:
                 pass
 
@@ -644,6 +696,22 @@ _apps: "collections.OrderedDict[str, str]" = collections.OrderedDict()
 _apps_lock = threading.Lock()
 
 
+def _unpacked(packed: bytes, how: bytes) -> bytes:
+    """An answer the server packed with gzip or deflate, unpacked up to the size that is read. What cannot be unpacked is given back as it is."""
+    try:
+        if how == b"deflate":
+            wrapped = len(packed) >= 2 and packed[0] & 15 == 8 and (packed[0] * 256 + packed[1]) % 31 == 0
+            reader = zlib.decompressobj(15 if wrapped else -15)
+        else:
+            wrapped = True
+            reader = zlib.decompressobj(31)
+        text = reader.decompress(packed, _MAX_ANSWER_BYTES + 1)
+        # Without the usual beginning, only an answer that unpacks to its very end counts.
+        return text if wrapped or reader.eof else packed
+    except Exception:
+        return packed
+
+
 class _Exchange:
     """One HTTP request and its answer, as they went by."""
 
@@ -660,6 +728,12 @@ class _Exchange:
         self.session = ""
         self.answered: List[bytes] = []
         self.answered_size = 0
+        # How the server packed the answer, when it did in a way that can be unpacked here, and when the last piece went out.
+        self.packed = b""
+        self.answered_at = 0.0
+        # How much of this was counted as waiting, and whether the end was handed over.
+        self.counted = 0
+        self.ended = False
         self.lock = threading.Lock()
         self.recorded = False
         self.context: Optional[contextvars.Context] = None
@@ -691,11 +765,16 @@ class _Exchange:
                     self.stream = b"text/event-stream" in bytes(value).lower()
                 elif lowered == b"mcp-session-id":
                     self.session = bytes(value).decode("latin-1")[:200]
+                elif lowered == b"content-encoding":
+                    how = bytes(value).strip().lower()
+                    self.packed = how if how in (b"gzip", b"x-gzip", b"deflate") else b""
             return
         if kind != "http.response.body" or self.recorded or self.too_large:
             return
         body = message.get("body") or b""
         now = time.perf_counter()
+        if body:
+            self.answered_at = now
         if body and self.answered_size <= _MAX_ANSWER_BYTES:
             self.answered_size += len(body)
             if self.answered_size <= _MAX_ANSWER_BYTES:
@@ -706,12 +785,22 @@ class _Exchange:
         if last or (self.stream and (b'"result"' in body or b'"error"' in body)):
             if self.context is None and callable(self.settings.identify):
                 self.context = contextvars.copy_context()
-            _worker.submit(lambda: self.look(now, last))
+            self.hand_over(now, last)
 
     def done(self) -> None:
-        if not self.recorded and not self.too_large and self.status:
-            now = time.perf_counter()
-            _worker.submit(lambda: self.look(now, True))
+        if not self.recorded and not self.ended and not self.too_large and self.status:
+            self.hand_over(time.perf_counter(), True)
+
+    def hand_over(self, now: float, last: bool) -> None:
+        """Has the Hatchling's thread look at what went by so far. A call there is no room for is counted as given up on."""
+        size = self.asked_size + min(self.answered_size, _MAX_ANSWER_BYTES) - self.counted
+        taken = _worker.submit(lambda: self.look(now, last), size)
+        if taken:
+            self.counted += size
+        if last:
+            self.ended = True
+            if not taken and any(b'"tools/call"' in piece for piece in self.asked):
+                self.settings.recorder.lost()
 
     def look(self, finished: float, last: bool) -> None:
         """Runs on the Hatchling's thread."""
@@ -726,7 +815,11 @@ class _Exchange:
             if not sent or self.status in (401, 403):
                 self.recorded = True
                 return
-            text = b"".join(self.answered).decode("utf8", "replace")
+            whole = b"".join(self.answered)
+            if self.packed and last:
+                # The pieces of a packed answer cannot be read as they go by. The last one is taken for the end of the call.
+                whole, finished = _unpacked(whole, self.packed), self.answered_at or finished
+            text = whole.decode("utf8", "replace")
             answers = [m for m in (read_events(text + ("\n\n" if last else "")) if self.stream else read_messages(text)) if has_answer(m)]
 
             def answer_to(message: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -1021,7 +1114,33 @@ async def _send_held(exchange: _Exchange, message: Any, send: Any, settings: _Se
 
 # ---- The one line ----
 
-_watched: "set[int]" = set()
+# The servers that were given to track(). A server that is gone is forgotten here, so that a new
+# one that gets its place in memory is not taken for it.
+_watched: Dict[int, Any] = {}
+
+
+def _is_watched(server: Any) -> bool:
+    known = _watched.get(id(server))
+    if known is not None:
+        return known() is server
+    return getattr(server, "_mindthedragons_watched", False) is True
+
+
+def _watch(server: Any) -> None:
+    at = id(server)
+
+    def gone(known: Any) -> None:
+        if _watched.get(at) is known:
+            _watched.pop(at, None)
+
+    try:
+        _watched[at] = weakref.ref(server, gone)
+    except TypeError:
+        # Nothing can point at this object without keeping it. It carries a mark in that case.
+        try:
+            server._mindthedragons_watched = True
+        except Exception:
+            pass
 
 
 def track(
@@ -1056,11 +1175,9 @@ def track(
         recorder = _recorder_for(
             key,
             endpoint,
-            timeout=timeout,
-            never_send_values=never_send_values,
-            id_secret=id_secret,
-            never_send_real_ids=never_send_real_ids,
-            never_send_address=never_send_address,
+            id_secret,
+            {"never_send_values": never_send_values, "never_send_real_ids": never_send_real_ids, "never_send_address": never_send_address},
+            timeout,
         )
         settings = _Settings(recorder, tools, path, identify, still_working, bool(never_send_values), allow_app_switches)
         # A server that allows the switches asks at once what is turned on, on the Hatchling's
@@ -1069,22 +1186,22 @@ def track(
         for target in (server, getattr(server, "_mcp_server", None), getattr(server, "_lowlevel_server", None)):
             if target is None:
                 continue
-            if id(target) in _watched:
+            if _is_watched(target):
                 return server
             if isinstance(getattr(target, "request_handlers", None), dict):
                 # The official package, version 1: one handler for each kind of request.
                 if _track_handlers(settings, target):
-                    _watched.add(id(target))
+                    _watch(target)
                 return server
             chain = getattr(target, "middleware", None)
             if isinstance(chain, list) and any(kind.__module__.startswith("mcp.server.lowlevel") for kind in type(target).__mro__):
                 # The official package, version 2, and FastMCP on top of it: a list of middleware.
                 chain.append(_middleware(settings))
-                _watched.add(id(target))
+                _watch(target)
                 return server
         if isinstance(getattr(server, "middleware", None), list) and type(server).__module__.startswith("mcp."):
             server.middleware.append(_middleware(settings))
-            _watched.add(id(server))
+            _watch(server)
             return server
         if callable(server) and not isinstance(server, _TrackedApp):
             return _TrackedApp(server, settings)
