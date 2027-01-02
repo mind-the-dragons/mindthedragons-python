@@ -37,7 +37,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from ._filters import INTENT_INPUT, LIKE_INPUT, MODEL_INPUT
-from ._observe import Tools, _sent_by, has_answer, read_events, read_messages, record_call
+from ._observe import Tools, _model_said, _sent_by, has_answer, read_events, read_messages, record_call
 from . import _recorder
 from ._recorder import Recorder
 from ._switches import INTRODUCTIONS, Asked, adjust_event, event_end, id_key, introduction_with_additions, list_with_additions, own_tools, prepare, report_in, reported, says_no_such_tool, take_added
@@ -420,7 +420,7 @@ def _finish(
                 "vendor_client": headers.get("x-anthropic-client"),
                 "identity": _who_is(settings, seen, context, note),
                 "intent_on": True,
-                "model_text": (taken or {}).get("model"),
+                "model_text": _model_said(wire_params, (taken or {}).get("model")),
                 "time": datetime.fromtimestamp(called_at, timezone.utc),
             },
         )
@@ -944,7 +944,7 @@ class _Exchange:
                             "vendor_client": headers.get("x-anthropic-client"),
                             "identity": identity,
                             "intent_on": True,
-                            "model_text": taken.get("model"),
+                            "model_text": _model_said(params, taken.get("model")),
                             "time": datetime.fromtimestamp(self.called_at, timezone.utc),
                         },
                     )

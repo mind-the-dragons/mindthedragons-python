@@ -58,7 +58,7 @@ from ._filters import (
 # in the header "X-MTD-SDK", so that Mind the Dragons can see which servers run an old version.
 # It says nothing about the customer's server. Raise the version with every change to the code.
 SDK = "hatchling-python"
-SDK_VERSION = "0.4.0"
+SDK_VERSION = "0.4.1"
 
 OUTCOMES = ("success", "pending", "input_required", "invalid_arguments", "error", "timeout", "cancelled", "unknown")
 FAILURE_KINDS = ("validation", "permission", "timeout", "rate_limited", "upstream_4xx", "upstream_5xx", "cancelled", "internal")

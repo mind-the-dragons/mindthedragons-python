@@ -3,6 +3,7 @@ import json
 import unittest
 from pathlib import Path
 
+from mindthedragons._observe import _model_said
 from mindthedragons._filters import is_new_user, like_answer, model_name, plain_id, private_name, public_address, safe_reason, safe_value
 
 HERE = Path(__file__).resolve().parent
@@ -13,6 +14,14 @@ def cases(name):
         if (folder / name).exists():
             return json.loads((folder / name).read_text(encoding="utf8"))["cases"]
     raise FileNotFoundError(name)
+
+
+class TheModelOnTheCall(unittest.TestCase):
+    def test_the_model_an_app_names_on_the_call_goes_first(self):
+        for model, want in (("gpt-6.3-astra", "gpt-6.3-astra"), (" ", "written"), (5, "written"), ("x" * 2000, "written")):
+            self.assertEqual(_model_said({"_meta": {"x-codex-turn-metadata": {"model": model}}}, "written"), want)
+        for params in ({}, {"_meta": "text"}, {"_meta": {"x-codex-turn-metadata": "text"}}):
+            self.assertEqual(_model_said(params, "written"), "written")
 
 
 class SharedCases(unittest.TestCase):

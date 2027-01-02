@@ -155,6 +155,15 @@ def _sent_by(params: Dict[str, Any], connected: Optional[str]) -> Dict[str, Any]
     return out
 
 
+def _model_said(params: Dict[str, Any], written: Any) -> Any:
+    """The name of the model that made a call. An app that names its model on the call itself knows
+    it for certain, so that name goes before the one the agent wrote. Only that name is read."""
+    meta = params.get("_meta")
+    turn = meta.get("x-codex-turn-metadata") if isinstance(meta, dict) else None
+    named = turn.get("model") if isinstance(turn, dict) else None
+    return named if isinstance(named, str) and len(named) <= 1024 and named.strip() != "" else written
+
+
 def _task_outcome(result: Dict[str, Any]) -> Optional[str]:
     """MCP's own way for a server to say "this is a long job": the answer is a task, not the
     tool's result. None for any other answer."""
@@ -456,7 +465,7 @@ def record_call(
         # but only what the service says the customer has turned on in the app.
         facts["intent_on"] = True
         facts["intent_text"] = (taken or {}).get("intent")
-        facts["model_text"] = (taken or {}).get("model")
+        facts["model_text"] = _model_said(params, (taken or {}).get("model"))
         facts["like_text"] = (taken or {}).get("like")
     recorder.record(facts)
     return True
