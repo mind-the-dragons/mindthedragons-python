@@ -14,7 +14,7 @@ The Hatchling is the part that runs on your server. It is one line in your code 
 pip install mindthedragons
 ```
 
-Your server's key comes from Mind the Dragons when you add your server. The address to send to (`endpoint`) is the same for every server: `https://ingest.mindthedragons.com`. The `https://` is required. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
+Your server's key comes from Mind the Dragons when you add your server. That is all the Hatchling needs: it knows the address to send to. Keep the key in a secret named `MINDTHEDRAGONS_KEY`. Never write it into your code.
 
 ## The one line
 
@@ -33,7 +33,7 @@ mcp = FastMCP("my-server")
 def list_sightings(start_date: str) -> str:
     ...
 
-track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="https://ingest.mindthedragons.com")
+track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"))
 ```
 
 **Any other Python web app (ASGI)**, such as a Starlette or FastAPI app with an MCP server you wrote yourself. Wrap the app and use the wrapped one from then on.
@@ -41,7 +41,7 @@ track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="https://ingest.mi
 ```python
 from mindthedragons import track
 
-app = track(app, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="https://ingest.mindthedragons.com")
+app = track(app, key=os.environ.get("MINDTHEDRAGONS_KEY"))
 ```
 
 Use one form for a server, never two. Giving the server to `track` and also wrapping its web app records every call twice.
@@ -88,7 +88,7 @@ def who(seen):
     token = get_access_token()
     return {"user": token.subject, "account": token.claims.get("org")} if token else None
 
-track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="https://ingest.mindthedragons.com", identify=who)
+track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"), identify=who)
 ```
 
 1. `identify` runs after the answer has been handed back, on the Hatchling's thread, and still sees what the request's own code could see, such as the signed-in user your MCP package keeps for the request. If it raises, or takes longer than two seconds, the call is recorded without IDs.
@@ -107,7 +107,7 @@ Some tools start a job that takes minutes and answer "still working". That answe
 2. A server with its own "still working" answer adds one setting:
 
 ```python
-track(mcp, key=..., endpoint="https://ingest.mindthedragons.com", still_working=lambda answer, tool: (answer.get("structuredContent") or {}).get("status") == "running")
+track(mcp, key=..., still_working=lambda answer, tool: (answer.get("structuredContent") or {}).get("status") == "running")
 ```
 
 It is given the tool's answer as MCP writes it. It runs after the answer has been handed back. Only the yes or no is used. Nothing from the answer is sent.
@@ -125,12 +125,12 @@ Some things are turned on in the Mind the Dragons app, with no change to your co
 **What agents see.** "Likes", "Reasons for calls", "What is missing", "Feedback" and "AI model name" add an optional input or a tool to your server, so your code has to allow them first, once:
 
 ```python
-track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="https://ingest.mindthedragons.com", allow_app_switches=True)
+track(mcp, key=os.environ.get("MINDTHEDRAGONS_KEY"), allow_app_switches=True)
 ```
 
 Without that word nothing in the Hatchling ever touches a request or an answer. With it:
 
-1. While a switch is on in the app, your server's list of tools goes out with what the switch adds. It is a copy: your own tools are not changed.
+1. While a switch is on in the app, your server's list of tools goes out with what the switch adds. While "Likes", "Reasons for calls", "What is missing" or "Feedback" is on, your server's introduction (`instructions`) also has a short text that asks agents for it, after your own opening lines. Your own text is not changed. It is a copy: your own tools are not changed.
 2. What a switch adds to a call is taken out before your tool's code sees it.
 3. A call to an added tool goes to your server first, so your own sign-in still decides who gets an answer. Your server has no such tool and says so, and only then does the agent get the added tool's answer. An answer in which your server refuses the request for another reason goes out as it is.
 4. It never waits on the network. Everything it adds has a name that starts with `mindthedragons_`. A tool that has an input of the same name itself is left alone.
@@ -145,7 +145,7 @@ For a server the one line does not cover, your code tells a recorder about each 
 ```python
 from mindthedragons import create_recorder
 
-recorder = create_recorder(key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="https://ingest.mindthedragons.com", tools=tools)
+recorder = create_recorder(key=os.environ.get("MINDTHEDRAGONS_KEY"), tools=tools)
 
 # after a tool call has answered:
 recorder.record(tool="list_sightings", outcome="invalid_arguments", invalid_inputs=[{"name": "start_date", "reason": "wrong_format"}], duration_ms=12)
@@ -158,7 +158,7 @@ recorder.record(tool="list_sightings", outcome="invalid_arguments", invalid_inpu
 | Setting | What it does |
 |---|---|
 | `key` | The key for this server. With no key the Hatchling does nothing. |
-| `endpoint` | The address records are sent to: `https://ingest.mindthedragons.com`. With no address the Hatchling does nothing. |
+| `endpoint` | Optional. The address records are sent to. Without it that is `https://ingest.mindthedragons.com`. Records always go out over `https://`, also when the address is given without it or with `http://`. Only a stand-in on the same computer (`localhost`) is reached over `http://`. An address that cannot be used is mentioned once in the server's log, and nothing is sent. |
 | `tools` | Your server's tool definitions, as it lists them. Optional: without it they are read from the server's own answers to `tools/list`. |
 | `path` | For a wrapped web app: only requests to this path are looked at. Default: paths that end in `/mcp`, and requests that carry MCP headers. |
 | `identify` | Says who a call is for. |

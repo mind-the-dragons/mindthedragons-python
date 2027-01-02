@@ -225,7 +225,7 @@ class What_it_sends(unittest.TestCase):
         other.flush()
         self.assertEqual((len(refusing.requests), other.dropped()), (1, 1))
         # Without a key, or with an address that is not a web address, nothing is sent at all.
-        for key, endpoint in [("", "https://ingest.test"), ("k", "file:///etc/passwd"), ("k", "")]:
+        for key, endpoint in [("", "https://ingest.test"), ("", None), ("k", "file:///etc/passwd"), ("k", "not an address")]:
             silent = Sink()
             none = Recorder(key, endpoint, send=silent.send)
             none.record(tool="list_sightings", outcome="success")

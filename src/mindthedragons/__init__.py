@@ -2,7 +2,7 @@
 
     from mindthedragons import track
 
-    track(server, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="...")
+    track(server, key=os.environ.get("MINDTHEDRAGONS_KEY"))
 
 track() is the one-line install. identify() says who a call is for from inside a tool.
 create_recorder() is the plain function for servers the one line does not cover. flush() waits

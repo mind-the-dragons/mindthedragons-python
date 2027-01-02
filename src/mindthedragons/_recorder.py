@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -57,7 +58,7 @@ from ._filters import (
 # in the header "X-MTD-SDK", so that Mind the Dragons can see which servers run an old version.
 # It says nothing about the customer's server. Raise the version with every change to the code.
 SDK = "hatchling-python"
-SDK_VERSION = "0.3.1"
+SDK_VERSION = "0.4.0"
 
 OUTCOMES = ("success", "pending", "input_required", "invalid_arguments", "error", "timeout", "cancelled", "unknown")
 FAILURE_KINDS = ("validation", "permission", "timeout", "rate_limited", "upstream_4xx", "upstream_5xx", "cancelled", "internal")
@@ -96,6 +97,56 @@ _MAX_ANSWER_FACT = 1_000_000_000
 _SPACE_LIKE = re.compile("[\u0000-\u0020\u007f-\u00a0\u1680\u2000-\u200b\u2028\u2029\u202f\u205f\u3000\ufeff]+")
 
 Send = Callable[[str, str, Dict[str, str], Optional[bytes], float], Tuple[int, Optional[bytes]]]
+
+# Where records go when the customer's code gives no address. It is the same for every server.
+DEFAULT_ENDPOINT = "https://ingest.mindthedragons.com"
+_MAX_ENDPOINT = 500
+# Each part can be read in one way only, so a long text takes no time. ASCII: without it, a few other letters count as "k" and "s".
+_ENDPOINT = re.compile(r"\A(?:(https?)://)?([a-z0-9-]+(?:\.[a-z0-9-]+)*|\[::1\])(:[0-9]{1,5})?(/[a-z0-9._~%/-]*)?\Z", re.IGNORECASE | re.ASCII)
+# True once the log was told about an address that cannot be used, so it is said only once.
+_told_about_endpoint = False
+_telling = threading.Lock()
+
+
+def clean_endpoint(given: Any) -> Optional[str]:
+    """The address to send to, made safe: "https://" is added when it is missing, "http://" becomes
+    "https://", and nothing given means the usual address. The key goes out with every request, so
+    it never travels unprotected. Only a stand-in on this same computer may be reached over "http://".
+
+    An address that cannot be used gives None: then nothing is sent, and the log says so once."""
+    if given is None:
+        return DEFAULT_ENDPOINT
+    text = given.strip() if isinstance(given, str) else None
+    if text == "":
+        return DEFAULT_ENDPOINT
+    parts = _ENDPOINT.search(text) if text is not None and len(text) <= _MAX_ENDPOINT else None
+    host = parts.group(2) if parts else ""
+    here = host.lower() in ("localhost", "127.0.0.1", "[::1]")
+    if parts is None or (not here and "." not in host):
+        _tell_about_endpoint()
+        return None
+    plain = (parts.group(1) or "").lower() == "http"
+    port = parts.group(3) or ""
+    # Port 80 is the port of "http://". It means nothing once the address is "https://".
+    if plain and not here and port == ":80":
+        port = ""
+    return ("http" if plain and here else "https") + "://" + host + port + (parts.group(4) or "").rstrip("/")
+
+
+def _tell_about_endpoint() -> None:
+    """Says once in the log that the address cannot be used. It never repeats what was given: that
+    could be the key, put in the wrong place. Python's own logging writes it to standard error
+    unless the server's code says otherwise, never to standard output. Never raises."""
+    global _told_about_endpoint
+    try:
+        with _telling:
+            if _told_about_endpoint:
+                return
+            _told_about_endpoint = True
+        logging.getLogger("mindthedragons").warning('Mind the Dragons: the "endpoint" setting is not a web address, so nothing is sent. Leave it out, or use %s', DEFAULT_ENDPOINT)
+    except Exception:
+        # A log that cannot be written to must never reach the customer's server.
+        pass
 
 
 # Requests that took too long and were left behind. They end by themselves.
@@ -136,7 +187,10 @@ def _default_send(method: str, address: str, headers: Dict[str, str], body: Opti
 def _send_once(method: str, address: str, headers: Dict[str, str], body: Optional[bytes], timeout: float) -> Tuple[int, Optional[bytes]]:
     """Sends one request with what comes with Python."""
     deadline = time.monotonic() + timeout
-    request = urllib.request.Request(address, data=body, headers=headers, method=method)
+    request = urllib.request.Request(address, data=body, method=method)
+    # Python follows a redirect. Headers added this way, and the key is in one, do not go along to another address.
+    for name, value in headers.items():
+        request.add_unredirected_header(name, value)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             read = bytearray()
@@ -296,7 +350,7 @@ class Recorder:
     def __init__(
         self,
         key: str,
-        endpoint: str,
+        endpoint: Optional[str] = None,
         *,
         tools: Optional[Sequence[Dict[str, Any]]] = None,
         timeout: float = 10.0,
@@ -309,9 +363,10 @@ class Recorder:
         wall: Optional[Callable[[], float]] = None,
     ) -> None:
         self._key = key if isinstance(key, str) else ""
-        base = endpoint.rstrip("/") if isinstance(endpoint, str) else ""
-        # Only a web address is ever sent to.
-        self._usable = bool(self._key) and (base.startswith("https://") or base.startswith("http://"))
+        cleaned = clean_endpoint(endpoint)
+        # Without a key or a usable address nothing leaves this server.
+        self._usable = bool(self._key) and cleaned is not None
+        base = cleaned or ""
         self.endpoint = base
         self._address = base + "/v1/records"
         self._settings_address = base + "/v1/settings"

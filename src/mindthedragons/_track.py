@@ -1,6 +1,6 @@
 # The Mind the Dragons Hatchling for Python: the one-line install.
 #
-#   track(server, key=os.environ.get("MINDTHEDRAGONS_KEY"), endpoint="...")
+#   track(server, key=os.environ.get("MINDTHEDRAGONS_KEY"))
 #
 # It listens to what the server is asked and what it answers. The server's own code does not change.
 #
@@ -26,6 +26,7 @@ import collections
 import collections.abc
 import contextvars
 import dataclasses
+import functools
 import inspect
 import os
 import threading
@@ -39,7 +40,7 @@ from ._filters import INTENT_INPUT, LIKE_INPUT, MODEL_INPUT
 from ._observe import Tools, _sent_by, has_answer, read_events, read_messages, record_call
 from . import _recorder
 from ._recorder import Recorder
-from ._switches import Asked, adjust_event, event_end, id_key, list_with_additions, own_tools, prepare, report_in, reported, says_no_such_tool, take_added
+from ._switches import INTRODUCTIONS, Asked, adjust_event, event_end, id_key, introduction_with_additions, list_with_additions, own_tools, prepare, report_in, reported, says_no_such_tool, take_added
 
 # A request larger than this is not recorded. An answer is read up to this size.
 _MAX_REQUEST_BYTES = 256 * 1024
@@ -549,6 +550,34 @@ def _middleware(settings: _Settings) -> Callable[..., Any]:
     return mindthedragons
 
 
+def _introducer(settings: _Settings) -> Callable[..., Any]:
+    """One more entry for the list of middleware, only for the server's introduction. It stands
+    first in that list, so it is the last to see the answer: what the server's own middleware does
+    with the introduction, such as a proxy that fills in the text of the server behind it, is done by then."""
+
+    async def mindthedragons_introduction(ctx: Any, call_next: Any) -> Any:
+        # The server runs exactly as it would without us. If it raises, the error passes through untouched.
+        result = await call_next(ctx)
+        try:
+            if getattr(ctx, "method", None) in INTRODUCTIONS and getattr(ctx, "request_id", None) is not None:
+                changed = introduction_with_additions(_plain(result), settings.listed(), settings.known.by_name)
+                if changed is not None:
+                    # It is a copy, of the same kind as what the server gave.
+                    return changed if isinstance(result, dict) else result.model_copy(update={"instructions": changed["instructions"]})
+        except Exception:
+            # Nothing we do may change the answer.
+            pass
+        return result
+
+    return mindthedragons_introduction
+
+
+def _add_middleware(settings: _Settings, chain: List[Any]) -> None:
+    chain.append(_middleware(settings))
+    if settings.switches:
+        chain.insert(0, _introducer(settings))
+
+
 def _own_list(result: Any) -> Any:
     """A list of tools without what the switches added to it."""
     try:
@@ -562,7 +591,8 @@ def _own_list(result: Any) -> Any:
 # ---- A server of the official MCP package, version 1 ----
 #
 # The package keeps one handler for each kind of request. Ours stands in front of the two for
-# tools, hands the request on as it is, and hands back the server's own answer.
+# tools, hands the request on as it is, and hands back the server's own answer. It answers
+# "initialize" itself, without a handler, so for the introduction ours stands in front of run().
 
 
 def _wrap_handler(settings: _Settings, server: Any, handler: Callable[..., Any], method: str) -> Callable[..., Any]:
@@ -663,6 +693,55 @@ def _list_for_agents(settings: _Settings, result: Any) -> Any:
     return type(result)(fresh) if root is not result else fresh
 
 
+def _introducing(settings: _Settings) -> Any:
+    """Version 1 answers "initialize" itself, from the options a connection was started with. This
+    makes a kind of those options that is the same in everything, but whose introduction starts
+    with what is turned on in the app at the moment it is read, which is when an AI app connects."""
+    from mcp.server.models import InitializationOptions
+
+    class Introducing(InitializationOptions):
+        def __getattribute__(self, name: str) -> Any:
+            value = super().__getattribute__(name)
+            if name != "instructions":
+                return value
+            try:
+                settings.hear()
+                wire = {"capabilities": {"tools": _plain(self.capabilities.tools)}, "instructions": value}
+                changed = introduction_with_additions(wire, settings.listed(), settings.known.by_name)
+                return value if changed is None else changed["instructions"]
+            except Exception:
+                return value
+
+    def introducing(options: Any) -> Any:
+        # Anything but the package's own options is left as it is.
+        if type(options) is not InitializationOptions:
+            return options
+        return Introducing.model_construct(_fields_set=set(options.model_fields_set), **options.__dict__)
+
+    return introducing
+
+
+def _introduce(settings: _Settings, server: Any) -> None:
+    """Has every connection of a server of version 1 start with options that introduce it with what
+    is turned on in the app. The options the server's own code made are not changed."""
+    introducing = _introducing(settings)
+    run = server.run
+
+    @functools.wraps(run)
+    async def mindthedragons(*args: Any, **given: Any) -> Any:
+        try:
+            if len(args) > 2:
+                args = (*args[:2], introducing(args[2]), *args[3:])
+            elif "initialization_options" in given:
+                given = {**given, "initialization_options": introducing(given["initialization_options"])}
+        except Exception:
+            # The connection then starts with the server's own options.
+            pass
+        return await run(*args, **given)
+
+    server.run = mindthedragons
+
+
 def _reported_result(report: Dict[str, Any], refusal: Any) -> Any:
     """The answer of an added tool, as an object of version 1."""
     import mcp.types as types
@@ -683,6 +762,12 @@ def _track_handlers(settings: _Settings, server: Any) -> bool:
             continue
         handlers[kind] = _wrap_handler(settings, server, handlers[kind], method)
         done = True
+    if done and settings.switches:
+        try:
+            _introduce(settings, server)
+        except Exception:
+            # The introduction then stays the server's own. Calls are recorded all the same.
+            pass
     # A tool that is added later replaces the handler. The line then has to come after the tools.
     return done
 
@@ -1167,14 +1252,25 @@ def track(
        A wrapped app is handed back. Use that one from then on.
 
     Use one form for a server, never both: otherwise every call is recorded twice.
-    With no key or no endpoint it does nothing at all.
+    With no key it does nothing at all. Leave "endpoint" out: the usual address is then used. With
+    one that is not a web address it does nothing either, and the log says so once.
+
+    With allow_app_switches=True, what is turned on in the Mind the Dragons app can change what
+    agents see. While reasons for calls, likes, what is missing or feedback is on there, the
+    introduction this server sends to an AI app that connects ("instructions") also has a few
+    sentences that ask agents for them. They come after your own opening lines. Your own text is not
+    changed.
     """
     try:
-        if not key or not endpoint or not isinstance(key, str) or not isinstance(endpoint, str):
+        if not key or not isinstance(key, str):
+            return server
+        # From here on everything uses the address in its safe form.
+        address = _recorder.clean_endpoint(endpoint)
+        if address is None:
             return server
         recorder = _recorder_for(
             key,
-            endpoint,
+            address,
             id_secret,
             {"never_send_values": never_send_values, "never_send_real_ids": never_send_real_ids, "never_send_address": never_send_address},
             timeout,
@@ -1196,11 +1292,11 @@ def track(
             chain = getattr(target, "middleware", None)
             if isinstance(chain, list) and any(kind.__module__.startswith("mcp.server.lowlevel") for kind in type(target).__mro__):
                 # The official package, version 2, and FastMCP on top of it: a list of middleware.
-                chain.append(_middleware(settings))
+                _add_middleware(settings, chain)
                 _watch(target)
                 return server
         if isinstance(getattr(server, "middleware", None), list) and type(server).__module__.startswith("mcp."):
-            server.middleware.append(_middleware(settings))
+            _add_middleware(settings, server.middleware)
             _watch(server)
             return server
         if callable(server) and not isinstance(server, _TrackedApp):
@@ -1232,15 +1328,15 @@ def create_recorder(
 ) -> Recorder:
     """For a server the one line does not cover: a recorder that your own code tells about each tool call.
 
-        recorder = create_recorder(key=..., endpoint=..., tools=tools)
+        recorder = create_recorder(key=..., tools=tools)
         recorder.record(tool="list_sightings", outcome="success", duration_ms=12)
 
-    record() only adds to a list in memory. Sending happens in the background. With no key or no
-    endpoint it does nothing.
+    record() only adds to a list in memory. Sending happens in the background. With no key it does
+    nothing. Leave "endpoint" out: the usual address is then used.
     """
     return _OwnRecorder(
         key or "",
-        endpoint or "",
+        endpoint,
         tools=tools,
         timeout=timeout,
         never_send_values=never_send_values,
